@@ -1,0 +1,13 @@
+[Unit]
+Description=teslausb Wi-Fi signal logger
+After=network.target
+
+[Service]
+# Set the address of the archive server (the NAS) that is pinged for reachability.
+Environment=NAS_IP=203.0.113.10
+ExecStart=/mutable/teslausb-monitor/wifilog.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
