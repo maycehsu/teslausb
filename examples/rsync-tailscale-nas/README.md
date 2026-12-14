@@ -47,6 +47,9 @@ Wi-Fi passwords, the VIN, SSH/BLE keys and the NAS address belong in your own co
   (`run/rsync_archive/connect-archive.sh`, `disconnect-archive.sh`) they are empty user hooks containing only
   `# Nothing to do.`. They now call `/mutable/teslausb-monitor/mark.sh`. Originals were backed up before the change.
   The versions used are in `hooks/`.
+* Optional (added 2026-12-14): `/root/bin/archive-clips.sh` is upstream's file plus one line that calls
+  `/mutable/teslausb-monitor/plan.sh` before each rsync (`hooks/archive-clips.sh`; the diff to upstream is that line only).
+  `plan.sh` does a `--dry-run` of the same transfer and sends the planned file list to the NAS monitor (see "Upload plan" below).
 * Everything else (`archiveloop`, `awake_start`, snapshot and archive scripts) is the stock upstream code. The setup file was
   edited for the settings above; BLE support was installed the same way upstream `configure.sh` does it.
 * The extra tools live outside the upstream tree, in `/mutable/teslausb-monitor/` (the writable partition):
@@ -61,12 +64,23 @@ Wi-Fi passwords, the VIN, SSH/BLE keys and the NAS address belong in your own co
 /root/bin/remountfs_rw
 install -m 755 examples/rsync-tailscale-nas/hooks/connect-archive.sh    /root/bin/connect-archive.sh
 install -m 755 examples/rsync-tailscale-nas/hooks/disconnect-archive.sh /root/bin/disconnect-archive.sh
+install -m 755 examples/rsync-tailscale-nas/hooks/archive-clips.sh      /root/bin/archive-clips.sh   # optional: upload plan
 mkdir -p /mutable/teslausb-monitor
 install -m 755 examples/rsync-tailscale-nas/pi/*.sh /mutable/teslausb-monitor/
 # optional Wi-Fi logger: set NAS_IP in the unit, then
 cp examples/rsync-tailscale-nas/pi/teslausb-wifilog.service /etc/systemd/system/ && systemctl enable --now teslausb-wifilog
 ```
 The hooks are best-effort and always exit 0, so they cannot break archiving.
+
+## Upload plan (what is about to be uploaded, and how complete it got)
+Before every rsync, `plan.sh` runs the same rsync with `--dry-run --out-format='PLAN|%i|%l|%n'` (nothing is sent or removed),
+and pushes a manifest `{"v":1,"created":<epoch>,"files":[[name,size,kind],...]}` to the NAS (`ssh <nas> "teslausb-plan push"`).
+Kinds: `N` new on the NAS, `U` exists with a different size (both need data), `T` exists with the same size and only a different
+time stamp. Every new snapshot has new file time stamps, so after an interrupted upload the retry lists the files that already
+arrived as `T` (rsync re-reads them to compare, but sends no data). They are shown apart and are not counted as uploaded data.
+The monitor compares the manifest with the files rsync finished (rsync logs a file only after all of its data arrived, so
+the file that was in flight when the link dropped is never counted) and shows planned vs completed files and bytes.
+The plan never blocks or fails the upload: a failed dry run simply means no plan for that attempt.
 
 ---
 
@@ -87,3 +101,11 @@ Pi 上只改了兩個上游留給使用者自訂的空殼掛勾（見下方）�
 * 只有 `/root/bin/connect-archive.sh`、`/root/bin/disconnect-archive.sh` 兩個空殼掛勾，改成呼叫 `/mutable/teslausb-monitor/mark.sh`。其他上游程式維持原樣。
 * 額外工具都放在可寫分割區 `/mutable/teslausb-monitor/`，儀表板專案在 https://github.com/maycehsu/teslausb-monitor 。
 * 準備這個分支時 Pi 離線，無法再做逐位元組的比對，清單來自當時修改前的備份與紀錄。
+* 選用（2026-12-14 新增）：`/root/bin/archive-clips.sh` 為上游檔案加一行，在每次 rsync 前呼叫 `/mutable/teslausb-monitor/plan.sh`（見下方「上傳計畫」）。
+
+## 上傳計畫（傳之前先回報「準備傳什麼」，傳完後看完整度）
+`archive-clips.sh`（`hooks/archive-clips.sh`，與上游只差一行）在每次 rsync 前呼叫 `plan.sh`：用相同參數加 `--dry-run` 算出這次會傳哪些檔案
+（不會傳資料、不會刪來源），整理成清單（檔名、大小、種類 N=NAS 沒有、U=大小不同、T=NAS 已有、只有時間戳不同）送到 NAS 的監控。
+每次快照的檔案時間戳都是新的，所以中斷後重傳時，先前已傳完的檔案會以 T 出現（rsync 會讀檔比對但不重送資料），監控會另外標示、不算進上傳量。
+監控把清單與 rsync 實際「完整收完」的檔案比對（rsync 在檔案收完後才記錄，被中斷的那一個不會算），顯示預計與完成的檔案數、容量與百分比。
+計畫失敗不影響上傳。
