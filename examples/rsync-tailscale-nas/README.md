@@ -109,3 +109,9 @@ Pi 上只改了兩個上游留給使用者自訂的空殼掛勾（見下方）�
 每次快照的檔案時間戳都是新的，所以中斷後重傳時，先前已傳完的檔案會以 T 出現（rsync 會讀檔比對但不重送資料），監控會另外標示、不算進上傳量。
 監控把清單與 rsync 實際「完整收完」的檔案比對（rsync 在檔案收完後才記錄，被中斷的那一個不會算），顯示預計與完成的檔案數、容量與百分比。
 計畫失敗不影響上傳。
+
+## Resume and size-only (2026-12-14)
+The real rsync in `hooks/archive-clips.sh` now also passes `--size-only --partial-dir="$PARTIAL_DIR"` (default `$(dirname "$RSYNC_PATH")/.teslausb-partial`, an absolute
+path on the NAS outside the TeslaCam tree; override with `RSYNC_PARTIAL_DIR`). A cut-off file is resumed on the next run and never appears half-written in TeslaCam;
+same-size files are skipped without a time-stamp re-check. `pi/plan.sh` uses the same flags in its dry run so the plan matches what is really sent.
+

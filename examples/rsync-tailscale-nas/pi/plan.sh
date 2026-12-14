@@ -7,8 +7,8 @@
 # 2. Turns the itemized result into a manifest  {"v":1,"created":<epoch>,"files":[[name,size,kind],...]}
 #      kind N = not on the NAS yet            (needs its data)
 #           U = on the NAS but size differs   (needs its data)
-#           T = on the NAS, same size, only the time stamp differs (rsync re-checks it, but no data is needed;
-#               every new snapshot has new time stamps, so a retry shows already-uploaded files as T)
+#           T = on the NAS, same size, only the time stamp differs (with --size-only these are skipped and no longer appear;
+#               kept for plans made by older versions of this script)
 # 3. Pushes it to the NAS (ssh "teslausb-plan push"), where the monitor compares it with what rsync completed.
 # Best effort: never fails, never blocks long (everything is time limited), and a failed plan never stops the upload.
 # A copy of the last manifest stays in /mutable/teslausb-monitor/plans/ (small; not pruned by this script).
@@ -20,8 +20,10 @@ mkdir -p "$D" 2>/dev/null
 TMP=$(mktemp /tmp/plan.XXXXXX 2>/dev/null) || exit 0
 trap 'rm -f "$TMP" "$TMP.json"' EXIT
 
-# Same options as archive-clips.sh minus the ones that only matter for a real run (--remove-source-files, --stats, --log-file).
-timeout 90 rsync -avRL --timeout=30 --no-perms --omit-dir-times --ignore-missing-args \
+# Same options as archive-clips.sh (incl. --size-only and --partial-dir, so the plan lists exactly what a real run would send)
+# minus the ones that only matter for a real run (--remove-source-files, --stats, --log-file).
+PARTIAL_DIR=${RSYNC_PARTIAL_DIR:-$(dirname "$RSYNC_PATH")/.teslausb-partial}
+timeout 90 rsync -avRL --timeout=30 --no-perms --omit-dir-times --size-only --partial-dir="$PARTIAL_DIR" --ignore-missing-args \
   --files-from="$LIST" --dry-run --out-format='PLAN|%i|%l|%n' "$SRC" "$RSYNC_USER@$RSYNC_SERVER:$RSYNC_PATH" > "$TMP" 2>/dev/null
 RC=$?
 # 0 = nothing to send or a plan; 24 = some source files vanished. Anything else (no connection, timeout): no plan.
