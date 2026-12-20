@@ -1,0 +1,36 @@
+services:
+  teslausb-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: teslausb-server:local
+    container_name: teslausb-server
+    restart: unless-stopped
+    environment:
+      PUID: "${PUID:-1000}"
+      PGID: "${PGID:-1000}"
+      TZ: "${TZ:-Asia/Taipei}"
+      SSH_PORT: "${SSH_PORT:-2223}"
+      WEB_PORT: "${WEB_PORT:-8897}"
+      WEB_BIND: "0.0.0.0"
+      API_TOKEN: "${API_TOKEN:?Set API_TOKEN in .env}"
+      DAEMON_TOKEN: "${DAEMON_TOKEN:-}"
+      PI_TAILSCALE_IP: "${PI_TAILSCALE_IP:-}"
+      STATE_DIR: "/data/state"
+      TESLACAM_DIR: "/data/teslacam"
+      PARTIAL_DIR: "/data/partial"
+      CHIME_DIR: "/data/chimes"
+    ports:
+      # Bind explicitly to your Tailscale IP (or 127.0.0.1 for local testing).
+      # Note for Synology DSM with Tailscale userspace networking:
+      # If the Tailscale interface IP cannot be bound from Docker bridge mode,
+      # comment out `ports:` and uncomment `network_mode: host` below.
+      - "${BIND_IP:-127.0.0.1}:${WEB_PORT:-8897}:${WEB_PORT:-8897}"
+      - "${BIND_IP:-127.0.0.1}:${SSH_PORT:-2223}:${SSH_PORT:-2223}"
+    # network_mode: host
+    volumes:
+      - "${TESLACAM_HOST_PATH:-./data/teslacam}:/data/teslacam"
+      - "${PARTIAL_HOST_PATH:-./data/partial}:/data/partial"
+      - "${STATE_HOST_PATH:-./data/state}:/data/state"
+      - "${CHIME_HOST_PATH:-./data/chimes}:/data/chimes:ro"
+      - "${CONFIG_HOST_PATH:-./config}:/config:ro"

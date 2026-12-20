@@ -1,0 +1,1941 @@
+#!/usr/bin/env python3
+"""teslausb-monitor web dashboard (read-only, Python 3.8+ stdlib only).
+
+Runs unchanged on the NAS (reads the data files locally) or on the Mac mini
+(reads them from the NAS over `ssh nas-host`).
+
+  teslausb_web.py [--bind IP] [--port N] [--source auto|local|ssh] [--ssh-host nas-host]
+
+Environment overrides: TESLAUSB_WEB_BIND, TESLAUSB_WEB_PORT, TESLAUSB_WEB_SOURCE, TESLAUSB_SSH_HOST,
+                       TESLAUSB_MON (data directory, default /data/state)
+
+Dashcam viewer: "/cam" (event list + synchronized multi-camera player), "/api/cam/events", "/api/cam/event?id=",
+"/cam/file?p=<path relative to --cam-root>[&dl=1]" (mp4/png/json only, Range supported, no traversal),
+"/api/cam/telemetry?p=<clip path>" (per-frame speed/steering/pedals/gear/blinkers/Autopilot/GPS from the SEI data in the MP4, cached in <TESLAUSB_MON>/data/telemetry),
+"/api/cam/export?id=" + POST "/api/cam/export" (optional 2x2 grid MP4 written to <TESLAUSB_MON>/export).
+Pages: "/" (single page, mobile first, inline CSS/JS, no CDN), "/fragment/live" (HTML of the status/sessions
+sections, polled every 10 s by the page), "/api/summary", "/api/chime", "/chime/audio?name=", "/chime/active.wav"
+(HTTP Range supported), "/healthz".
+
+Volume (reworked 2026-12-11): each chime card has a volume selector (-6..+6 dB, 0 = original, or normalize to max).
+POST /api/chime/volume/preview {name, gain | normalize:true} writes a temp preview under <TESLAUSB_MON>/chime/volprev,
+served by GET /chime/preview.wav?id=. POST /api/chime/apply accepts optional "gain" / "normalize" and writes the
+processed WAV to <TESLAUSB_MON>/chime/active.wav (what the Pi fetches). Nothing is written to the lock-chime folder.
+
+Read-only EXCEPT one narrowly scoped endpoint: POST /api/chime/apply (JSON {"name": "<file in the lock-chime
+folder>", "convert": bool}). It only records the selection (validated against the folder listing) in
+<TESLAUSB_MON>/chime/ and, when asked, makes an ffmpeg-converted copy there. See chime.py.
+"""
+import argparse, calendar, html, json, os, queue, re, socket, subprocess, sys, threading, time, urllib.parse
+from collections import OrderedDict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import config as CFG
+import teslausb_report as R
+import chime as CH
+import wifi as WF
+import cam as CAM
+import camview as CV
+import camexport as CX
+import manage as MG
+import telemetry as TM
+import live as LV
+import control as CTRL
+import api_v1 as API1
+
+NAS_BASE = CFG.state_dir()
+PI = CFG.pi_ip()
+CACHE_TTL = 15
+LIVE = None                # live.LiveMon (NAS-side live measurement of a running upload), set by main()
+APPLY_LOCK = threading.Lock()
+
+
+class Source:
+    """Fetches events.tsv + per-connection rsync logs, locally or over ssh."""
+    def __init__(self, mode, ssh_host, base):
+        self.ssh_host, self.base = ssh_host, base
+        if mode == "auto":
+            mode = "local"
+        self.mode = mode
+        self.lock = threading.Lock()
+        self.cache = None; self.cache_t = 0
+
+    def _ssh(self, remote_cmd, timeout=25):
+        return subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", self.ssh_host, remote_cmd],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+
+    def fetch(self):
+        with self.lock:
+            ttl = 2 if (LIVE is not None and LIVE.any_active()) else CACHE_TTL      # near real time while an upload runs
+            if self.cache and time.time() - self.cache_t < ttl:
+                return self.cache
+            data = self._fetch_local() if self.mode == "local" else self._fetch_ssh()
+            self.cache, self.cache_t = data, time.time()
+            return data
+
+    def _fetch_local(self):
+        d = self.base
+        ev = ""
+        try:
+            with open(os.path.join(d, "events.tsv"), errors="replace") as f: ev = f.read()
+        except OSError: pass
+        logs = {}
+        ld = os.path.join(d, "rsynclogs")
+        try:
+            for n in os.listdir(ld):
+                if n.endswith(".log"):
+                    with open(os.path.join(ld, n), errors="replace") as f: logs[n[:-4]] = f.read()
+        except OSError: pass
+        wifi = ""
+        try:
+            with open(os.path.join(d, "wifi.tsv"), errors="replace") as f: wifi = f.read()
+        except OSError: pass
+        plans = {}                      # upload plans (manifests) pushed by the Pi: data/plans/<id>.json (newest 500)
+        pdir = os.path.join(d, "plans")
+        try:
+            for n in sorted(x for x in os.listdir(pdir) if x.endswith(".json"))[-500:]:
+                try:
+                    with open(os.path.join(pdir, n), errors="replace") as f: plans[n[:-5]] = f.read()
+                except OSError: pass
+        except OSError: pass
+        return dict(events=ev, logs=logs, wifi=wifi, plans=plans, ts_status=self._tailscale_local(), error=None, origin="local files on this host",
+                    active=active_rsync_logs(), partial=(0 if LIVE is not None else partial_bytes(CAM.CAM_ROOT)),
+                    log_mtimes=log_mtimes(ld), partial_mtime=(None if LIVE is not None else partial_mtime(CAM.CAM_ROOT)))
+
+    def _fetch_ssh(self):
+        # one ssh round trip: events, rsync logs, tailscale status
+        cmd = ("cat %s/data/events.tsv 2>/dev/null; echo '@@@WIFI'; cat %s/data/wifi.tsv 2>/dev/null; echo '@@@LOGS'; "
+               "for f in %s/data/rsynclogs/*.log; do [ -f \"$f\" ] && { echo \"@@@FILE $(basename \"$f\")\"; cat \"$f\"; }; done; "
+               "echo '@@@PLANS'; for f in $(ls %s/data/plans/*.json 2>/dev/null | tail -n 300); do echo \"@@@FILE $(basename \"$f\")\"; cat \"$f\"; echo; done; "
+               "echo '@@@TS'; /var/packages/Tailscale/target/bin/tailscale status --json 2>/dev/null") % (NAS_BASE, NAS_BASE, NAS_BASE, NAS_BASE)
+        try:
+            p = self._ssh(cmd)
+            if p.returncode != 0:
+                return dict(events="", logs={}, wifi="", ts_status=None, origin="ssh " + self.ssh_host,
+                            error="ssh %s failed (rc=%d): %s" % (self.ssh_host, p.returncode, p.stderr.decode(errors="replace").strip()[:200]))
+            out = p.stdout.decode(errors="replace")
+        except Exception as e:
+            return dict(events="", logs={}, wifi="", ts_status=None, origin="ssh " + self.ssh_host, error="ssh error: %s" % e)
+        ev, _, rest = out.partition("@@@WIFI\n")
+        wifi, _, rest = rest.partition("@@@LOGS\n")
+        logs_part, _, ts_part = rest.partition("@@@TS\n")
+        logs_part, _, plans_part = logs_part.partition("@@@PLANS\n")
+        plans = {}
+        for chunk in plans_part.split("@@@FILE ")[1:]:
+            name, _, body = chunk.partition("\n")
+            if name.endswith(".json"): plans[name[:-5]] = body
+        logs = {}
+        for chunk in logs_part.split("@@@FILE ")[1:]:
+            name, _, body = chunk.partition("\n")
+            if name.endswith(".log"): logs[name[:-4]] = body
+        tsj = None
+        try: tsj = json.loads(ts_part) if ts_part.strip() else None
+        except ValueError: tsj = None
+        return dict(events=ev, logs=logs, wifi=wifi, plans=plans, ts_status=tsj, error=None, origin="ssh " + self.ssh_host, active=None, partial=0)
+
+    def _tailscale_local(self):
+        for exe in ("/var/packages/Tailscale/target/bin/tailscale", "/usr/local/bin/tailscale",
+                    "/Applications/Tailscale.app/Contents/MacOS/Tailscale", "tailscale"):
+            try:
+                p = subprocess.run([exe, "status", "--json"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
+                if p.returncode == 0 and p.stdout.strip():
+                    return json.loads(p.stdout.decode(errors="replace"))
+            except Exception:
+                continue
+        return None
+
+
+def pi_online(tsj):
+    if not tsj: return None
+    peers = list((tsj.get("Peer") or {}).values())
+    if (tsj.get("Self") or {}).get("HostName") == "teslausb": return True
+    for p in peers:
+        if (PI and PI in (p.get("TailscaleIPs") or [])) or p.get("HostName") == "teslausb":
+            return bool(p.get("Online"))
+    return None
+
+
+def pi_last_seen(tsj):
+    """Epoch of the Pi's Tailscale LastSeen (None when unknown / currently connected)."""
+    if not tsj: return None
+    for p in list((tsj.get("Peer") or {}).values()):
+        if (PI and PI in (p.get("TailscaleIPs") or [])) or p.get("HostName") == "teslausb":
+            m = re.match(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)", p.get("LastSeen") or "")
+            if m and int(m.group(1)) > 2000:
+                return calendar.timegm(tuple(int(x) for x in m.groups()) + (0, 0, 0))
+    return None
+
+
+LOGFILE_RE = re.compile(r"--log-file=(\S*/rsynclogs/([^/\s]+)\.log)")
+
+
+def active_rsync_logs():
+    """Ids (log basename without .log) of rsync --server processes running on this host right now."""
+    ids = set()
+    try:
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit(): continue
+            try:
+                with open("/proc/%s/cmdline" % pid, "rb") as f: cmd = f.read().replace(b"\0", b" ").decode(errors="replace")
+            except OSError:
+                continue
+            if "rsync" not in cmd: continue
+            m = LOGFILE_RE.search(cmd)
+            if m: ids.add(m.group(2))
+    except OSError:
+        return None
+    return ids
+
+
+STALL_AFTER = 120        # seconds without progress (and Pi offline) before a live rsync counts as stalled
+
+
+def log_mtimes(ld):
+    out = {}
+    try:
+        for n in os.listdir(ld):
+            if n.endswith(".log"):
+                try: out[n[:-4]] = os.stat(os.path.join(ld, n)).st_mtime
+                except OSError: pass
+    except OSError:
+        pass
+    return out
+
+
+def partial_mtime(root):
+    """Newest mtime of rsync temporary files under root (None if there are none)."""
+    latest = None
+    for dp, dns, fns in os.walk(root):
+        dns[:] = [d for d in dns if d != "@eaDir"]
+        for n in fns:
+            if n.startswith(".") and not n.startswith(".."):
+                try: m = os.stat(os.path.join(dp, n)).st_mtime
+                except OSError: continue
+                if latest is None or m > latest: latest = m
+    return latest
+
+
+def partial_bytes(root):
+    """Bytes of rsync temporary files (.<name>.XXXXXX) under root: data received for files still being transferred."""
+    total = 0
+    for dp, dns, fns in os.walk(root):
+        dns[:] = [d for d in dns if d != "@eaDir"]
+        for n in fns:
+            if n.startswith(".") and not n.startswith(".."):
+                try: total += os.stat(os.path.join(dp, n)).st_size
+                except OSError: pass
+    return total
+
+
+def build(src_obj, days):
+    raw = src_obj.fetch()
+    ls = None
+    if LIVE is not None:
+        if LIVE.thread is None: LIVE.probe_once()          # no background thread (tests / one-shot use)
+        ls = LIVE.snapshot()
+    lvmap = None
+    if ls is not None:
+        lvmap = {}
+        for cid, L in ls["conns"].items():
+            if L["active"]:
+                i = L.get("inflight")
+                lvmap[cid] = dict(inflight_bytes=(i["bytes"] if i and i.get("kind") != "T" else 0), last_progress=L["last_progress"])
+    conns = parse_events(raw["events"], raw["logs"], raw.get("active"), raw.get("partial", 0),
+                         raw.get("log_mtimes"), raw.get("partial_mtime"), pi_online(raw["ts_status"]), live=lvmap)
+    conns = [c for c in conns if c["src"] == PI]
+    ss = R.sessions(conns, 10 * 60)
+    attach_plans(ss, parse_plans(raw.get("plans")))
+    for s in ss:
+        if s["status"] != "running" and any(c.get("stalled") for c in s["conns"]):
+            s["status"] = "stalled"
+            lp = max(c.get("last_progress", c["end"]) for c in s["conns"] if c.get("stalled"))
+            s["last_progress"] = lp
+    daily = OrderedDict()
+    today = time.localtime()
+    start_day = time.mktime((today.tm_year, today.tm_mon, today.tm_mday, 0, 0, 0, 0, 0, -1)) - (days - 1) * 86400
+    for i in range(days):
+        d = time.strftime("%Y-%m-%d", time.localtime(start_day + i * 86400 + 3600))
+        daily[d] = [0, 0, 0, 0, 0.0, 0.0]   # sessions, connected, files, bytes, speed_bytes, speed_ms
+    for s in ss:
+        d = time.strftime("%Y-%m-%d", time.localtime(s["start"]))
+        if d in daily:
+            t = daily[d]; t[0] += 1; t[1] += s["dur"]; t[2] += s["files"]; t[3] += s["bytes"]; t[4] += s["sb"]; t[5] += s["sms"]
+    marks = {"connect": None, "disconnect": None}
+    for c in conns:
+        if c["kind"].startswith("mark:"):
+            k = c["kind"][5:]
+            if k in marks: marks[k] = c["start"]
+    live = live_view(ss, ls, raw.get("log_mtimes"), time.time())
+    return dict(live=live, sessions=ss, daily=daily, marks=marks, online=pi_online(raw["ts_status"]), last_seen=pi_last_seen(raw["ts_status"]),
+                error=raw["error"], origin=raw["origin"], generated=int(time.time()), wifi=WF.parse(raw.get("wifi", "")))
+
+
+def parse_events(text, logs, active=None, partial=0, log_mtimes=None, partial_mtime=None, pi_online=None, live=None):
+    """Same logic as R.load(), but from strings (so it also works with data fetched over ssh)."""
+    conns = OrderedDict()
+    for line in text.splitlines():
+        p = line.rstrip("\n").split("\t")
+        if len(p) < 2: continue
+        if p[0] == "S" and len(p) >= 6:
+            conns[p[1]] = dict(id=p[1], start=int(p[2]), src=p[3], kind=p[4], cmd=p[5],
+                               end=None, rc=None, bytes=0, files=0, partial=0)
+        elif p[0] == "E" and p[1] in conns and len(p) >= 6:
+            c = conns[p[1]]
+            c["end"] = int(p[2]); c["rc"] = int(p[3]); c["bytes"] = int(p[4]); c["files"] = int(p[5])
+            c["partial"] = int(p[6]) if len(p) > 6 else 0
+            if len(p) > 8 and p[8].strip():
+                try: c["elapsed_ms"] = int(p[8])
+                except ValueError: pass
+    now = time.time()
+    for c in conns.values():
+        if c["end"] is None:
+            lg = logs.get(c["id"])
+            # Still open: running if its rsync process is alive (uploads over a slow link can take far longer
+            # than 10 min); without process info fall back to the 10 min rule.
+            if active is not None and c["kind"] == "rsync":
+                alive = c["id"] in active
+            else:
+                alive = now - c["start"] < 600
+            if alive:
+                c["end"] = int(now); c["rc"] = "run"
+                if c["kind"] == "rsync":
+                    # live progress: completed files from the per-connection rsync log + bytes of the temp file in flight
+                    # completed files only (the log line is written after a file's data has been fully received);
+                    # files that only had their time stamp updated ("..t") carry no data and are counted apart
+                    items = parse_items(lg or "")
+                    c["items"] = items
+                    c["files"] = sum(1 for i in items if i[2])
+                    c["retimed"] = sum(1 for i in items if not i[2])
+                    lv = (live or {}).get(c["id"])
+                    # bytes of the file in flight: measured on the NAS (receiver's open temp file); fallback = temp files scan
+                    c["bytes"] = sum(i[1] for i in items if i[2]) + (lv["inflight_bytes"] if lv else (partial or 0))
+                    c["live"] = True
+                    # last progress = newest of the rsync log mtime and the in-flight temp file mtime
+                    lp = [t for t in ((log_mtimes or {}).get(c["id"]), partial_mtime, lv["last_progress"] if lv else None) if t]
+                    last_prog = max(lp) if lp else c["start"]
+                    last_prog = min(max(last_prog, c["start"]), now)
+                    c["last_progress"] = last_prog
+                    # actively transferring only if the Pi is online on Tailscale, or progress moved recently
+                    if (pi_online is not True and now - last_prog > STALL_AFTER) or (lv is not None and now - last_prog > LV.STALL_AFTER):
+                        c["rc"] = "stalled"; c["end"] = int(last_prog); c["stalled"] = True
+            else:
+                c["end"] = c["start"]; c["rc"] = "lost"
+    for c in conns.values():
+        # finished rsync connections: recount from the rsync log. The E line of events.tsv counts every itemized file,
+        # including already-uploaded files re-sent with only a new time stamp (">f..t"), and for an interrupted
+        # connection (no rsync summary) its byte figure is the sum of ALL those file sizes. Keep the real transfers only.
+        if c["kind"] == "rsync" and not c.get("live") and c["end"] is not None and c["rc"] != "lost" and logs.get(c["id"]):
+            items = parse_items(logs[c["id"]])
+            c["items"] = items
+            c["files"] = sum(1 for i in items if i[2])
+            c["retimed"] = sum(1 for i in items if not i[2])
+            if c.get("partial"):
+                c["bytes"] = sum(i[1] for i in items if i[2])
+    for c in conns.values():
+        c["xfer_ms"] = None; c["rate_bps"] = None
+        if c["kind"] == "rsync" and c["bytes"] > 0:
+            rate, first, lastf = log_info_text(logs.get(c["id"], ""))
+            if c.get("live"):
+                # stalled: freeze at the last progress so the average does not decay while nothing arrives
+                el = (c["last_progress"] if c.get("stalled") else c["end"]) - c["start"]
+                if el > 0: c["xfer_ms"] = el * 1000
+                continue
+            if rate: c["rate_bps"] = rate
+            if "elapsed_ms" in c:
+                ms = c["elapsed_ms"]
+                if first is not None:
+                    trimmed = c["start"] * 1000 + ms - first * 1000
+                    if 0 < trimmed < ms: ms = trimmed
+                c["xfer_ms"] = ms
+            else:
+                sec = c["end"] - c["start"]
+                if first is not None and lastf is not None and lastf - first > sec: sec = lastf - first
+                c["xfer_ms"] = sec * 1000
+    return sorted(conns.values(), key=lambda c: c["start"])
+
+
+ITEM_DONE_RE = re.compile(r"\] >f[^|]*\|(\d+)\|")
+ITEM_RE = re.compile(r"\] (>f[^|]*)\|(\d+)\|(.*)$")
+
+
+def parse_items(text):
+    """Files the NAS-side rsync finished receiving, from a per-connection rsync log: [(name, size, carried_data)].
+    rsync writes an itemize line only after the whole file arrived, so a file cut off by a dropped connection never
+    appears. carried_data is False for ">f..t......" (same size already on the NAS, only the time stamp differed:
+    the content is compared, not re-sent)."""
+    out = []
+    for line in (text or "").splitlines():
+        m = ITEM_RE.search(line)
+        if not m: continue
+        fl = m.group(1)
+        data = "+" in fl or fl[2:4] != ".."
+        out.append((m.group(3), int(m.group(2)), data))
+    return out
+
+
+def parse_plans(raw):
+    """Upload plans pushed by the Pi (NAS: data/plans/<id>.json) -> [dict(id, received, created, files=[(name, size, kind)])] oldest first."""
+    out = []
+    for pid, txt in (raw or {}).items():
+        try:
+            d = json.loads(txt)
+            files = [(str(e[0]), int(e[1]), str(e[2])) for e in d["files"]]
+            out.append(dict(id=pid, received=int(d["received"]), created=int(d.get("created") or d["received"]), files=files))
+        except (ValueError, KeyError, TypeError, IndexError):
+            continue
+    out.sort(key=lambda p: p["received"])
+    return out
+
+
+CLIP_RE = re.compile(r"^(\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d)-.+\.mp4$", re.IGNORECASE)
+EVENT_KINDS = ("SavedClips", "SentryClips", "TrackClips")
+
+
+def clip_key(name):
+    """One Tesla clip segment = the per-camera mp4 files sharing a timestamp prefix YYYY-MM-DD_HH-MM-SS inside one folder.
+    Returns (folder, prefix) or None for files that are not clip videos (event.json, thumb.png, event.mp4, ...)."""
+    folder, _, base = name.replace("\\", "/").rpartition("/")
+    m = CLIP_RE.match(base)
+    return (folder, m.group(1)) if m else None
+
+
+def event_key(name):
+    """Event folder (SavedClips/<ts>, SentryClips/<ts>, ...) or None for RecentClips and other folders."""
+    parts = name.replace("\\", "/").split("/")
+    if len(parts) >= 3 and parts[-3] in EVENT_KINDS:
+        return "/".join(parts[-3:-1])
+    return None
+
+
+def clip_stats(planned, done):
+    """Clip / event counts for a plan. A clip (event) counts as done only when every planned file of it is done."""
+    clips, events = {}, {}
+    for n in planned:
+        ck = clip_key(n)
+        if ck is not None: clips.setdefault(ck, []).append(n)
+        ek = event_key(n)
+        if ek is not None: events.setdefault(ek, []).append(n)
+    dc = sum(1 for ms in clips.values() if all(x in done for x in ms))
+    de = sum(1 for ms in events.values() if all(x in done for x in ms))
+    # loose clips: clip segments outside event folders (RecentClips, loose files directly in SavedClips/SentryClips, ...)
+    loose = dict((k, ms) for k, ms in clips.items() if event_key(k[0] + "/x") is None and event_key(ms[0]) is None)
+    dl = sum(1 for ms in loose.values() if all(x in done for x in ms))
+    return dict(clips=len(clips), done_clips=dc, events=len(events), done_events=de, loose=len(loose), done_loose=dl)
+
+
+def attach_plans(ss, plans):
+    """Per session: files/bytes the Pi planned to upload (kinds N/U, from the dry run before each rsync) versus files
+    rsync fully completed. s["plan"] is None when the session has no plan (older sessions)."""
+    for s in ss:
+        s["_planned"] = {}; s["_retime"] = {}
+        s["retimed"] = sum(c.get("retimed", 0) for c in s["conns"])
+        # A plan is pushed right before its rsync starts, so it belongs to the session only if that session still has an
+        # upload rsync starting at/after it. Plans that arrive after the session's last upload (e.g. a manual dry run while
+        # the Pi idles, grouped into the session by the 10 min gap) are not attached to it.
+        rs = [c["start"] for c in s["conns"] if c["kind"] == "rsync"]
+        last_rs = max(rs) if rs else None
+        ps = [p for p in plans if rs and s["start"] - 5 <= p["received"] <= last_rs + 5]
+        if not ps:
+            s["plan"] = None; continue
+        planned, retime = {}, {}
+        for p in ps:
+            for name, size, kind in p["files"]:
+                if kind in ("N", "U"): planned[name] = size
+                else: retime[name] = size
+        for name in planned: retime.pop(name, None)
+        done = set()
+        for c in s["conns"]:
+            for name, size, data in c.get("items", ()): done.add(name)
+        pf, pb = len(planned), sum(planned.values())
+        df = sum(1 for n in planned if n in done)
+        db = sum(sz for n, sz in planned.items() if n in done)
+        s["_planned"] = planned; s["_retime"] = retime
+        cs = clip_stats(planned, done)
+        s["plan"] = dict(files=pf, bytes=pb, done_files=df, done_bytes=db,
+                         clips=cs["clips"], done_clips=cs["done_clips"], events=cs["events"], done_events=cs["done_events"],
+                         loose=cs["loose"], done_loose=cs["done_loose"],
+                         pct_files=100.0 if pf == 0 else 100.0 * df / pf,
+                         pct_bytes=100.0 if pb == 0 else 100.0 * db / pb,
+                         retimed=len(retime), retimed_bytes=sum(retime.values()), plans=len(ps), planned_at=ps[0]["received"])
+
+
+def log_info_text(text):
+    from datetime import datetime
+    rate = first = lastf = None
+    for line in text.splitlines():
+        m = R.LOG_TS.match(line); t = None
+        if m:
+            try: t = datetime.strptime(m.group(1), "%Y/%m/%d %H:%M:%S").timestamp()
+            except ValueError: t = None
+        if t is not None and first is None: first = t
+        if t is not None and R.ITEM_FILE.search(line): lastf = t
+        if "bytes/sec" in line or "B/s" in line:
+            r = R.RATE_RE.search(line)
+            if r:
+                v = float(r.group(1).replace(",", ""))
+                rate = v * {"": 1, "k": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}[r.group(2)]
+    return rate, first, lastf
+
+
+# ---------------------------------------------------------------- rendering
+def esc(x): return html.escape(str(x))
+def fmt_ts(t): return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)) if t else "尚無紀錄"
+def fmt_short(t): return time.strftime("%m-%d %H:%M", time.localtime(t)) if t else "-"
+
+def ago(t, now=None):
+    if not t: return "尚無紀錄"
+    d = int((now or time.time()) - t)
+    if d < 0: d = 0
+    if d < 10: return "剛剛"
+    if d < 60: return "%d 秒前" % d
+    if d < 3600: return "%d 分鐘前" % (d // 60)
+    if d < 86400: return "%d 小時前" % (d // 3600)
+    return "%d 天前" % (d // 86400)
+
+def hd_zh(sec):
+    sec = int(sec); h, r = divmod(sec, 3600); m, s = divmod(r, 60)
+    if h: return "%d 小時 %02d 分" % (h, m)
+    if m: return "%d 分 %02d 秒" % (m, s)
+    return "%d 秒" % s
+
+def speed_txt(v): return "-" if v is None else "%.2f MB/s" % v
+
+STATUS_ZH = {"ok": ("完成", "ok"), "running": ("傳輸中", "run"), "lost-end": ("中斷（無結束紀錄）", "bad"), "interrupted": ("中途中斷", "bad"),
+            "stalled": ("已中斷（等待重連）", "warn")}
+def status_chip(s):
+    if s in STATUS_ZH:
+        t, c = STATUS_ZH[s]
+    else:
+        t, c = ("錯誤 (%s)" % s[6:-1] if s.startswith("error(") else s), "bad"
+    return "<span class='chip %s'>%s</span>" % (c, esc(t))
+
+
+def chart_svg(daily):
+    days = list(daily.items())
+    W, H, L, Bm, T = 760, 260, 60, 40, 16
+    pw, ph = W - L - 70, H - Bm - T
+    maxb = max([t[3] for _, t in days] + [1])
+    speeds = [R.avg_speed(t[4], t[5]) for _, t in days]
+    maxs = max([s for s in speeds if s] + [1])
+    n = len(days); slot = pw / max(n, 1); bw = slot * 0.55
+    out = ['<svg viewBox="0 0 %d %d" width="100%%" role="img" aria-label="每日上傳量與平均速度" class="chart">' % (W, H)]
+    for i in range(5):
+        y = T + ph - ph * i / 4
+        out.append('<line class="gl" x1="%d" y1="%.1f" x2="%d" y2="%.1f"/>' % (L, y, L + pw, y))
+        out.append('<text class="ax" x="%d" y="%.1f" font-size="11" text-anchor="end">%s</text>' % (L - 6, y + 4, esc(R.hb(maxb * i / 4))))
+        out.append('<text class="ax2" x="%d" y="%.1f" font-size="11">%.1f</text>' % (L + pw + 6, y + 4, maxs * i / 4))
+    pts = []
+    for i, (d, t) in enumerate(days):
+        x = L + slot * i + (slot - bw) / 2
+        h = ph * t[3] / maxb
+        out.append('<rect class="bar" x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="2"><title>%s: %s</title></rect>' % (x, T + ph - h, bw, h, d, esc(R.hb(t[3]))))
+        if n <= 16 or i % 2 == 0:
+            out.append('<text class="ax" x="%.1f" y="%d" font-size="10" text-anchor="middle">%s</text>' % (x + bw / 2, H - Bm + 16, d[5:]))
+        s = speeds[i]
+        if s is not None:
+            pts.append((L + slot * i + slot / 2, T + ph - ph * s / maxs, d, s))
+    if len(pts) > 1:
+        out.append('<polyline class="ln" fill="none" stroke-width="2" points="%s"/>' % " ".join("%.1f,%.1f" % (p[0], p[1]) for p in pts))
+    for x, y, d, s in pts:
+        out.append('<circle class="dt" cx="%.1f" cy="%.1f" r="3.5"><title>%s: %.2f MB/s</title></circle>' % (x, y, d, s))
+    out.append('<rect class="bar" x="%d" y="%d" width="12" height="12"/><text class="ax" x="%d" y="%d" font-size="11">上傳量（左軸）</text>' % (L, H - 14, L + 16, H - 4))
+    out.append('<line class="ln" x1="%d" y1="%d" x2="%d" y2="%d" stroke-width="2"/><text class="ax" x="%d" y="%d" font-size="11">平均速度 MB/s（右軸）</text>' % (L + 170, H - 8, L + 190, H - 8, L + 195, H - 4))
+    out.append("</svg>")
+    return "".join(out)
+
+
+CSS = """
+:root{color-scheme:dark light;--bg:#0b0f14;--panel:#141a22;--panel2:#1b2430;--line:#263142;--txt:#e8eef6;--mut:#8d9db3;--accent:#4ea1ff;--accent2:#2f6fe0;--ok:#3ddc97;--bad:#ff6b6b;--warn:#f5a524}
+@media (prefers-color-scheme:light){:root{--bg:#f2f5f9;--panel:#fff;--panel2:#eef2f7;--line:#dbe2ea;--txt:#15202c;--mut:#5b6a7c;--accent:#1d6fdc;--accent2:#1858b5;--ok:#12804f;--bad:#c62f2f;--warn:#a85f00}}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang TC","Noto Sans TC","Microsoft JhengHei","Segoe UI",Helvetica,Arial,sans-serif;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+main{max-width:1040px;margin:0 auto;padding:16px 14px 48px}
+header.top{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:4px 0 14px}
+header.top h1{font-size:20px;margin:0;letter-spacing:.2px}
+header.top .sub{color:var(--mut);font-size:12px}
+.pulse{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--ok);margin-right:6px;vertical-align:middle}
+.pulse.stale{background:var(--bad)}
+h2{font-size:16px;margin:26px 0 10px;display:flex;align-items:center;gap:8px}
+h2 small{color:var(--mut);font-weight:400;font-size:12px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:14px 16px}
+.grid{display:grid;gap:12px}
+.g2{grid-template-columns:repeat(2,minmax(0,1fr))}
+.g4{grid-template-columns:repeat(2,minmax(0,1fr))}
+@media (min-width:720px){.g4{grid-template-columns:repeat(4,minmax(0,1fr))}.hero{grid-template-columns:1.1fr 1.6fr!important}}
+.k{font-size:12px;color:var(--mut)}.v{font-size:19px;font-weight:600;margin-top:2px;word-break:break-word}.v small{font-size:12px;font-weight:400;color:var(--mut)}
+.hero{display:grid;grid-template-columns:1fr;gap:12px}
+.badge{display:inline-flex;align-items:center;gap:8px;padding:6px 14px;border-radius:999px;font-weight:600;font-size:15px;border:1px solid var(--line);background:var(--panel2)}
+.badge i{width:10px;height:10px;border-radius:50%;background:var(--mut);display:inline-block}
+.badge.on{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 45%,transparent)}.badge.on i{background:var(--ok);box-shadow:0 0 0 4px color-mix(in srgb,var(--ok) 25%,transparent)}
+.badge.off{color:var(--bad)}.badge.off i{background:var(--bad)}
+.chip{display:inline-block;padding:1px 9px;border-radius:999px;font-size:12px;border:1px solid var(--line);background:var(--panel2);white-space:nowrap}
+.chip.ok{color:var(--ok)}.chip.bad{color:var(--bad)}.chip.run{color:var(--accent)}.chip.warn{color:var(--warn)}
+.wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
+table{border-collapse:collapse;width:100%;font-size:13.5px}
+th,td{padding:9px 10px;text-align:right;white-space:nowrap;border-bottom:1px solid var(--line)}
+th{color:var(--mut);font-weight:500;font-size:12px}
+td.l,th.l{text-align:left}tr:last-child td{border-bottom:0}table.sess th,table.sess td{padding:8px 7px;white-space:normal}table.sess td .muted{margin-top:1px}
+.muted{color:var(--mut);font-size:12px}
+.pbar{height:6px;border-radius:4px;background:var(--panel2);overflow:hidden;margin:4px 0;min-width:110px}.pbar i{display:block;height:100%;background:var(--accent)}.pbar.ok i{background:var(--ok)}.pbar.bad i{background:var(--bad)}
+.err{background:color-mix(in srgb,var(--bad) 14%,var(--panel));border:1px solid color-mix(in srgb,var(--bad) 50%,transparent);padding:10px 14px;border-radius:12px;margin-bottom:12px}
+/* collapsible 統計 section (collapsed by default) */
+.fold{margin:26px 0 0}
+.fold>summary{cursor:pointer;list-style:none;display:flex;align-items:center;gap:8px;min-height:44px;padding:8px 14px;font-size:16px;font-weight:600;background:var(--panel);border:1px solid var(--line);border-radius:16px;-webkit-tap-highlight-color:transparent;touch-action:manipulation;user-select:none;-webkit-user-select:none}
+.fold>summary::-webkit-details-marker{display:none}
+.fold>summary::marker{content:""}
+.fold>summary:before{content:"▸";display:inline-block;color:var(--mut);transition:transform .2s ease;flex:none}
+.fold[open]>summary:before{transform:rotate(90deg)}
+.fold>summary small{color:var(--mut);font-weight:400;font-size:12px}
+.fold>summary .fold-state{margin-left:auto;color:var(--accent);font-weight:500;font-size:12px;white-space:nowrap}
+.fold .fold-state .opened{display:none}.fold[open] .fold-state .opened{display:inline}.fold[open] .fold-state .closed{display:none}
+.fold[open]>summary{border-radius:16px 16px 0 0;border-bottom-color:transparent}
+.fold>summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.fold-body{display:grid;grid-template-rows:0fr}
+.fold[open]>.fold-body{grid-template-rows:1fr;transition:grid-template-rows .25s ease}
+.fold-inner{overflow:hidden;min-height:0}
+.fold[open]>.fold-body>.fold-inner{padding-top:10px}
+@media (prefers-reduced-motion:reduce){.fold[open]>.fold-body,.fold>summary:before{transition:none}}
+details.panel>summary{cursor:pointer;font-weight:600;list-style:none}details.panel>summary::-webkit-details-marker{display:none}
+details.panel>summary:before{content:"▸";display:inline-block;margin-right:8px;color:var(--mut);transition:transform .15s}details[open].panel>summary:before{transform:rotate(90deg)}
+.chart .wl{stroke:var(--accent);fill:none;stroke-width:2}.chart .wd{fill:var(--accent)}.chart .wx{fill:var(--bad)}.chart .wb{fill:var(--bad);opacity:.13}.chart .wg{fill:var(--mut);opacity:.12}
+.chart{max-width:900px;margin-top:10px}.chart .gl{stroke:var(--line)}.chart .ax{fill:var(--mut)}.chart .ax2{fill:var(--warn)}.chart .bar{fill:var(--accent)}.chart .ln{stroke:var(--warn)}.chart .dt{fill:var(--warn)}
+/* chime gallery */
+.applied{display:flex;gap:14px;align-items:center}
+.applied .meta{min-width:0;flex:1}
+.applied .name{font-size:17px;font-weight:600;word-break:break-all}
+.toolbar{display:flex;gap:10px;align-items:center;margin:12px 0}
+.toolbar input{flex:1;min-width:0;padding:10px 14px;border-radius:12px;border:1px solid var(--line);background:var(--panel);color:var(--txt);font-size:16px;outline:none}
+.toolbar input:focus{border-color:var(--accent)}
+.gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:12px}
+.chime{position:relative;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:14px 14px 12px;overflow:hidden;display:flex;flex-direction:column;gap:10px}
+.chime:before{content:"";position:absolute;left:0;top:0;right:0;height:3px;background:hsl(var(--h,210) 70% 55%)}
+.chime.active{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
+.chime .row{display:flex;gap:12px;align-items:center}
+.pbtn{flex:none;width:58px;height:58px;border-radius:50%;border:0;background:hsl(var(--h,210) 70% 50%);color:#fff;font-size:22px;display:flex;align-items:center;justify-content:center;cursor:pointer;padding:0;touch-action:manipulation}
+.pbtn:active{transform:scale(.95)}
+.pbtn .ic-stop{display:none}.playing .pbtn .ic-play{display:none}.playing .pbtn .ic-stop{display:inline}
+.playing .pbtn{background:var(--accent2)}
+.chime .info{min-width:0;flex:1}
+.chime .title{font-weight:600;font-size:16px;line-height:1.3;word-break:break-word}
+.chime .fn{font:11.5px ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--mut);word-break:break-all}
+.chime .desc{font-size:12.5px;color:var(--mut)}
+.chime .meta{display:flex;flex-wrap:wrap;gap:6px}
+.bar-wrap{height:4px;background:var(--panel2);border-radius:4px;overflow:hidden}.bar-fill{height:100%;width:0;background:var(--accent)}
+.chime.playing .bar-fill{transition:width .2s linear}
+.act{display:flex;gap:8px;align-items:center;justify-content:space-between}
+.abtn{border:1px solid var(--line);background:var(--panel2);color:var(--txt);border-radius:12px;padding:9px 14px;font-size:14px;cursor:pointer;touch-action:manipulation;min-height:40px}
+.abtn.primary{background:var(--accent2);border-color:var(--accent2);color:#fff}
+.abtn:disabled{opacity:.5}
+.tag{font-size:12px;padding:2px 10px;border-radius:999px;background:var(--accent2);color:#fff;font-weight:600}
+.msg{min-height:20px;font-size:13px;margin-top:8px}
+.msg.bad{color:var(--bad)}.msg.ok{color:var(--ok)}
+.vol{border-top:1px dashed var(--line);padding-top:8px}
+.vol>summary{cursor:pointer;font-size:13.5px;color:var(--mut);list-style:none;padding:4px 0}.vol>summary::-webkit-details-marker{display:none}
+.vol>summary:before{content:"🔊 ";}
+.vol .vrow{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px}
+.vol select{flex:1;min-width:130px;padding:9px 10px;border-radius:12px;border:1px solid var(--line);background:var(--panel2);color:var(--txt);font-size:15px;min-height:40px}
+.vol .vprev{display:flex;gap:10px;align-items:center;margin-top:10px;padding:8px;border-radius:12px;background:var(--panel2)}
+.vol .vprev .pbtn{width:44px;height:44px;font-size:17px}
+.vol .vinfo{font-size:12.5px;color:var(--mut);flex:1;min-width:0;word-break:break-all}
+.banner{display:none;margin:10px 0;padding:10px 14px;border-radius:12px;background:color-mix(in srgb,var(--warn) 16%,var(--panel));border:1px solid var(--warn);cursor:pointer}
+.nav{display:flex;gap:8px;flex-wrap:wrap}.nav a{color:var(--txt);text-decoration:none;padding:7px 14px;border-radius:999px;border:1px solid var(--line);background:var(--panel);font-size:14px;white-space:nowrap}.nav a.on{background:var(--accent2);border-color:var(--accent2);color:#fff}
+footer{margin-top:28px;color:var(--mut);font-size:12px;line-height:1.6}
+"""
+
+# ---------------------------------------------------------------- live fragment (status / sessions / totals)
+def count_txt(events, clips, files, nbytes, loose=0):
+    """「X 個事件（共 Y 段、Z 個檔案，size）」; loose clip segments outside event folders are appended as 「＋N 段單獨片段」."""
+    t = "%d 個事件（共 %d 段、%d 個檔案，%s）" % (events, clips, files, R.hb(nbytes))
+    if loose: t += "＋%d 段單獨片段" % loose
+    return t
+
+
+def plan_cell(s):
+    """Completeness of one session: files/bytes the Pi planned to upload vs files rsync fully completed."""
+    p = s.get("plan")
+    st = s["status"]
+    bad = st in ("interrupted", "lost-end", "stalled") or st.startswith("error(")
+    rt = s.get("retimed", 0)
+    if not p:
+        return "<span class='muted'>無預估（此次上傳前沒有計畫清單）</span>" + ("<div class='muted'>另 %d 檔僅更新時間</div>" % rt if rt else "")
+    left_f, left_b = p["files"] - p["done_files"], p["bytes"] - p["done_bytes"]
+    cls = "ok" if left_f == 0 else ("bad" if bad else "run")
+    left_txt = count_txt(p["events"] - p["done_events"], p["clips"] - p["done_clips"], left_f, left_b, p["loose"] - p["done_loose"])
+    h = ["<div><b>%d%%</b>（容量）</div>" % int(p["pct_bytes"])]
+    h.append("<div class='pbar %s'><i style='width:%.1f%%'></i></div>" % (cls, p["pct_bytes"]))
+    h.append("<div class='muted'>預計傳輸 %s<br>完成 %s<br>未完成 %s</div>" % (
+        esc(count_txt(p["events"], p["clips"], p["files"], p["bytes"], p["loose"])),
+        esc(count_txt(p["done_events"], p["done_clips"], p["done_files"], p["done_bytes"], p["done_loose"])),
+        esc(left_txt)))
+    if left_f > 0 and bad:
+        h.append("<div class='muted' style='color:var(--bad)'>⚠ 中斷：還有 %s 沒傳完</div>" % esc(left_txt))
+    elif left_f == 0 and bad:
+        h.append("<div class='muted' style='color:var(--warn)'>曾中斷，之後重試已把預計的檔案補傳完成</div>")
+    elif left_f > 0 and st == "running":
+        h.append("<div class='muted'>傳輸中：剩 %s</div>" % esc(left_txt))
+    elif left_f > 0:
+        h.append("<div class='muted' style='color:var(--warn)'>有 %s 未傳（可能已不在來源）</div>" % esc(left_txt))
+    if p["retimed"]:
+        h.append("<div class='muted'>另 %d 檔已在 NAS，僅更新時間（不需傳資料）</div>" % p["retimed"])
+    return "".join(h)
+
+
+_MONO = {}
+
+
+def live_view(ss, ls, log_mtimes, now):
+    """Numbers for the live panel (newest session), measured on the NAS: state, live rate, plan vs done, file in flight."""
+    if not ss: return None
+    # newest session that actually contains an upload rsync: a later session made only of marks / wifi pushes / "exit"
+    # (e.g. the Pi reconnecting after a boot) must not blank the live panel
+    s = None
+    for cand in reversed(ss):
+        if any(c["kind"] == "rsync" for c in cand["conns"]): s = cand; break
+    if s is None: return None
+    rcs = [c for c in s["conns"] if c["kind"] == "rsync"]
+    c = rcs[-1]
+    L = ((ls or {}).get("conns") or {}).get(c["id"]) or {}
+    if c.get("stalled"): state = "stalled"
+    elif c["rc"] == "run": state = "running"
+    elif c["rc"] in (0, 24): state = "done"
+    else: state = "interrupted"
+    parts = (ls or {}).get("partials") or []
+    pmap = dict((p["name"], p) for p in parts)
+    planned = s.get("_planned") or {}
+    infl = L.get("inflight")
+    cur = None
+    if infl and state != "done":
+        name = infl["name"]; size = infl.get("size") or planned.get(name)
+        nbytes = infl["bytes"]; resumable = False
+        if state == "interrupted":
+            pp = pmap.get(os.path.basename(name))
+            if pp: nbytes = pp["bytes"]; resumable = True       # rsync kept the data in the partial dir; the next attempt reuses it
+        kind = infl.get("kind") or ("N" if name in planned else None)
+        cur = dict(name=name, bytes=nbytes, size=size, pct=(round(100.0 * nbytes / size, 1) if size else None), kind=kind, resumable=resumable)
+    other_parts = [p for p in parts if not cur or os.path.basename(cur["name"]) != p["name"]]
+    last_data = L.get("last_progress") or (log_mtimes or {}).get(c["id"]) or c["end"]
+    v = dict(state=state, session_start=s["start"], connections=len(rcs),
+             failed_connections=sum(1 for x in rcs if x["rc"] not in (0, 24, "run", "stalled")),
+             rate_MBps=round(L.get("rate", 0.0), 3) if state == "running" else 0.0,
+             rate_last_MBps=round(L.get("last_rate") or 0.0, 3), avg_MBps=None if s["speed"] is None else round(s["speed"], 3),
+             last_data_at=int(last_data) if last_data else None,
+             interrupted_at=int(c["end"]) if state == "interrupted" else None,
+             detected_at=int(L["ended"]) if (state == "interrupted" and L.get("ended")) else None,
+             current=cur, retimed_files=s.get("retimed", 0),
+             stale_partials=dict(files=len(other_parts), bytes=sum(p["bytes"] for p in other_parts)),
+             planned_files=None, planned_bytes=None)
+    p = s.get("plan")
+    if p:
+        inflight_b = cur["bytes"] if cur and cur["kind"] in ("N", "U") else 0
+        v.update(planned_files=p["files"], planned_bytes=p["bytes"], done_files=p["done_files"], done_bytes=p["done_bytes"],
+                 remaining_files=p["files"] - p["done_files"], remaining_bytes=p["bytes"] - p["done_bytes"],
+                 planned_clips=p["clips"], done_clips=p["done_clips"], remaining_clips=p["clips"] - p["done_clips"],
+                 planned_events=p["events"], done_events=p["done_events"], remaining_events=p["events"] - p["done_events"],
+                 planned_loose=p["loose"], done_loose=p["done_loose"], remaining_loose=p["loose"] - p["done_loose"],
+                 done_pct_bytes=round(p["pct_bytes"], 1),
+                 remaining_to_send_bytes=max(0, p["bytes"] - p["done_bytes"] - inflight_b), inflight_bytes=inflight_b,
+                 pct_files=round(p["pct_files"], 1),
+                 pct_bytes=round(100.0 if p["bytes"] == 0 else min(100.0, 100.0 * (p["done_bytes"] + inflight_b) / p["bytes"]), 1))
+        if state == "running":       # a file that just landed shows up in the rsync log a moment after the next temp file appears: never let "left to send" jump back up
+            k = (s["start"], p["files"], p["bytes"])
+            prev = _MONO.get(k)
+            if prev:
+                v["remaining_to_send_bytes"] = min(v["remaining_to_send_bytes"], prev[0]); v["pct_bytes"] = max(v["pct_bytes"], prev[1])
+            _MONO.clear() if len(_MONO) > 20 else None
+            _MONO[k] = (v["remaining_to_send_bytes"], v["pct_bytes"])
+    else:
+        v.update(done_files=s["files"], done_bytes=s["bytes"])
+    v["sig"] = [state, v["planned_files"], v.get("done_files"), len(rcs), v["failed_connections"], s["start"]]
+    return v
+
+
+def count_sub(clips, files, nbytes, loose=0):
+    t = "共 %d 段、%d 個檔案，%s" % (clips, files, R.hb(nbytes))
+    if loose: t += "＋%d 段單獨片段" % loose
+    return t
+
+
+def live_panel(v):
+    """HTML of the live transfer panel (replaced in place by the SSE stream and by /fragment/live)."""
+    if not v: return ""
+    st = v["state"]
+    hm = lambda t: time.strftime("%H:%M:%S", time.localtime(t)) if t else "-"
+    if st == "running":
+        chip = "<span class='chip run'>● 傳輸中</span>"
+    elif st == "stalled":
+        chip = "<span class='chip warn'>⏸ 停滯：%s 起沒有新資料</span>" % esc(hm(v["last_data_at"]))
+    elif st == "interrupted":
+        chip = "<span class='chip bad'>⚠ 中斷 %s</span> <span class='muted'>（最後收到資料 %s）</span>" % (esc(hm(v["interrupted_at"])), esc(hm(v["last_data_at"])))
+    else:
+        chip = "<span class='chip ok'>✓ 已完成</span>"
+    sub = "第 %d 次連線" % v["connections"]
+    if v["failed_connections"]: sub += " · 已中斷 %d 次後續傳" % v["failed_connections"]
+    h = ["<h2>即時傳輸 <small>由 NAS 直接量測 · 即時推送</small></h2><div class='panel'>"]
+    h.append("<div style='display:flex;gap:10px;align-items:center;flex-wrap:wrap'>%s <span class='muted'>%s · 本次開始 %s</span></div>" % (chip, esc(sub), esc(hm(v["session_start"]))))
+    if st == "running": rate = "%.2f MB/s" % v["rate_MBps"]; rsub = "平均 %s" % (("%.2f MB/s" % v["avg_MBps"]) if v["avg_MBps"] else "-")
+    elif st == "stalled": rate = "0 MB/s"; rsub = "斷線前 %.2f MB/s" % v["rate_last_MBps"]
+    elif st == "interrupted": rate = "—"; rsub = "斷線前 %.2f MB/s" % v["rate_last_MBps"]
+    else: rate = "—"; rsub = "平均 %s" % (("%.2f MB/s" % v["avg_MBps"]) if v["avg_MBps"] else "-")
+    tiles = [("目前速率", rate, rsub)]
+    if v["planned_files"] is not None:
+        tiles.append(("預計傳輸", "%d 個事件" % v["planned_events"], count_sub(v["planned_clips"], v["planned_files"], v["planned_bytes"], v["planned_loose"])))
+        tiles.append(("已成功傳完", "%d 個事件" % v["done_events"], "%s（容量 %d%%）" % (count_sub(v["done_clips"], v["done_files"], v["done_bytes"], v["done_loose"]), int(v["done_pct_bytes"]))))
+        extra = "還要傳 %s" % R.hb(v["remaining_to_send_bytes"])
+        if v["inflight_bytes"]: extra += "（目前檔案已收 %s）" % R.hb(v["inflight_bytes"])
+        tiles.append(("未完成", "%d 個事件" % v["remaining_events"], "%s · %s" % (count_sub(v["remaining_clips"], v["remaining_files"], v["remaining_bytes"], v["remaining_loose"]), extra)))
+    else:
+        tiles.append(("預計上傳", "—", "此次沒有計畫清單"))
+        tiles.append(("已成功傳完", "%d 檔" % v["done_files"], R.hb(v["done_bytes"])))
+    h.append("<div class='grid g4' style='margin-top:10px'>%s</div>" % "".join(
+        "<div><div class='k'>%s</div><div class='v' style='font-size:17px'>%s</div><div class='muted'>%s</div></div>" % (esc(a), esc(b), esc(c)) for a, b, c in tiles))
+    if v["planned_files"] is not None:
+        cls = "ok" if st == "done" else ("bad" if st == "interrupted" else "run")
+        h.append("<div class='pbar %s' style='margin-top:10px'><i style='width:%.1f%%'></i></div><div class='muted'>整體進度 %.0f%%（容量，含目前檔案已收部分）</div>" % (cls, v["pct_bytes"], v["pct_bytes"]))
+    cur = v["current"]
+    if cur:
+        nm = cur["name"]
+        pct = cur["pct"]
+        if cur["kind"] == "T":
+            line = "核對中（已在 NAS，不需傳資料）"
+        elif pct is not None:
+            line = "%s / %s（%.0f%%）" % (R.hb(cur["bytes"]), R.hb(cur["size"]), pct)
+        else:
+            line = "已收 %s" % R.hb(cur["bytes"])
+        if cur["resumable"]: line += " · 已保留，下次連線續傳"
+        h.append("<div style='margin-top:10px'><div class='k'>%s</div><div style='font-size:13.5px;word-break:break-all'>%s</div>"
+                 "<div class='pbar %s'><i style='width:%.1f%%'></i></div><div class='muted'>%s</div></div>" % (
+                     "目前檔案" if st in ("running", "stalled") else "中斷時的檔案", esc(nm), "bad" if st == "interrupted" else "run", min(100.0, pct or 0.0), esc(line)))
+    notes = []
+    if v["retimed_files"]: notes.append("另有 %d 檔已在 NAS，只更新時間（不需傳資料）" % v["retimed_files"])
+    if v["stale_partials"]["files"]: notes.append("NAS 暫存的續傳檔 %d 個 / %s（等下次連線續傳）" % (v["stale_partials"]["files"], R.hb(v["stale_partials"]["bytes"])))
+    if st == "interrupted": notes.append("NAS 偵測到連線中斷；上面的數字是斷線前已完整傳完的部分，Pi 重新連上後會續傳")
+    if notes: h.append("<div class='muted' style='margin-top:8px'>%s</div>" % esc("；".join(notes)))
+    h.append("</div>")
+    return "".join(h)
+
+
+def live_payload(src):
+    """JSON for one SSE event: live numbers + the rendered panel + a signature that changes when the rest of the page should reload."""
+    data = build(src, 7)
+    v = data.get("live")
+    return json.dumps(dict(t=time.time(), live=v, html=live_panel(v), sig=(v or {}).get("sig"), active=bool(v and v["state"] in ("running", "stalled"))),
+                      ensure_ascii=False, separators=(",", ":"))
+
+
+class Hub:
+    """One background computation shared by all SSE viewers (cost does not grow with the number of viewers).
+    Computes about once a second while an upload runs (and pushes every tick, the rate/bytes move), every 2 s when idle
+    (pushes only on change, plus a heartbeat every 10 s). Sleeps completely when nobody is connected."""
+    def __init__(self, src):
+        self.src = src; self.cond = threading.Condition()
+        self.viewers = 0; self.seq = 0; self.payload = None; self.thread = None
+        self.last_emit = 0.0; self.last_body = None
+        self._subs = set(); self._sub_lock = threading.Lock()
+
+    def subscribe(self):
+        q = queue.Queue(maxsize=16)
+        with self._sub_lock:
+            self._subs.add(q)
+        return q
+
+    def unsubscribe(self, q):
+        with self._sub_lock:
+            self._subs.discard(q)
+
+    def notify_control(self):
+        with self._sub_lock:
+            subs = list(self._subs)
+        for q in subs:
+            try:
+                q.put_nowait("control")
+            except queue.Full:
+                pass
+
+    def add(self):
+        with self.cond:
+            self.viewers += 1
+            if self.thread is None:
+                self.thread = threading.Thread(target=self._loop, daemon=True); self.thread.start()
+            self.cond.notify_all()
+        if self.payload is None:
+            try: self._tick(force=True)
+            except Exception: pass
+
+    def remove(self):
+        with self.cond: self.viewers = max(0, self.viewers - 1)
+
+    def wait(self, seq, timeout):
+        with self.cond:
+            if self.seq <= seq: self.cond.wait(timeout)
+            if self.seq > seq: return self.seq, self.payload
+            return seq, None
+
+    def _tick(self, force=False):
+        body = live_payload(self.src)
+        d = json.loads(body); active = d["active"]
+        core = json.dumps([d["live"] and dict((k, x) for k, x in d["live"].items() if k != "sig")], sort_keys=True)
+        now = time.time()
+        changed = core != self.last_body
+        if force or active or changed or now - self.last_emit >= 10:
+            with self.cond:
+                self.seq += 1; self.payload = body; self.last_body = core; self.last_emit = now
+                self.cond.notify_all()
+        return active
+
+    def _loop(self):
+        while True:
+            with self.cond:
+                while self.viewers == 0: self.cond.wait(30)
+            t0 = time.time(); active = False
+            try: active = self._tick()
+            except Exception: pass
+            time.sleep(max(0.1, (1.0 if active else 2.0) - (time.time() - t0)))
+
+
+FOLD_STATE = "<span class='fold-state'><span class='closed'>點擊展開</span><span class='opened'>點擊收合</span></span>"
+
+def fold_start(fid, title_html, opened):
+    """Collapsible section header (collapsed by default); title_html is trusted markup built by the caller."""
+    return ("<details class='fold' id='%s'%s><summary>%s%s</summary><div class='fold-body'><div class='fold-inner'>"
+            % (fid, " open" if opened else "", title_html, FOLD_STATE))
+
+FOLD_END = "</div></div></details>"
+
+
+def live_html(data, days, n, stats_open=False, recent_open=False, wifi_open=False):
+    ss = data["sessions"]; daily = data["daily"]; now = time.time()
+    wrows = data.get("wifi") or []
+    on = data["online"]
+    last = ss[-1] if ss else None
+    h = []
+    if data["error"]:
+        h.append('<div class="err">資料來源異常：%s</div>' % esc(data["error"]))
+    # ---- current connection status
+    badge = ('<span class="badge on"><i></i>線上</span>' if on else
+             ('<span class="badge off"><i></i>離線</span>' if on is False else '<span class="badge"><i></i>未知</span>'))
+    cands = [t for t in (data.get("last_seen"), data["marks"]["connect"], data["marks"]["disconnect"], last["end"] if last else None) if t]
+    seen = "現在" if on else (ago(max(cands), now) if cands else "尚無紀錄")
+    h.append("<h2>連線狀態 <small>teslausb → NAS</small></h2>")
+    h.append('<div class="hero"><div class="panel"><div class="k">Pi（Tailscale）</div><div style="margin:8px 0 10px">%s</div>'
+             '<div class="grid g2"><div><div class="k">最後上線</div><div class="v" style="font-size:16px">%s</div></div>'
+             '<div><div class="k">最後連上 / 斷開標記</div><div class="v" style="font-size:13px;font-weight:500">%s<br>%s</div></div></div></div>' % (
+                 badge, esc(seen), esc(fmt_short(data["marks"]["connect"]) + " 連上"), esc(fmt_short(data["marks"]["disconnect"]) + " 斷開")))
+    if last:
+        running = last["status"] == "running"
+        stalled = last["status"] == "stalled"
+        h.append('<div class="panel"><div class="k">%s %s</div><div class="grid g4" style="margin-top:8px">'
+                 '<div><div class="k">開始</div><div class="v" style="font-size:16px">%s</div></div>'
+                 '<div><div class="k">連線時間</div><div class="v" style="font-size:16px">%s</div></div>'
+                 '<div><div class="k">已傳資料</div><div class="v" style="font-size:16px">%s <small>%d 個檔案</small></div></div>'
+                 '<div><div class="k">平均速度</div><div class="v" style="font-size:16px">%s</div></div></div>'
+                 '<div style="margin-top:10px;border-top:1px solid var(--line);padding-top:8px"><div class="k">完整度（預計上傳 vs 實際完整傳完）</div>%s</div></div>' % (
+                     "目前連線" if (running or stalled) else "最近一次傳輸", status_chip(last["status"]), esc(fmt_short(last["start"])),
+                     esc(hd_zh(last["dur"] if not running else now - last["start"])), esc(R.hb(last["bytes"])), last["files"], esc(speed_txt(last["speed"])), plan_cell(last)))
+        if stalled:
+            h.append('<div class="panel muted" style="margin-top:8px">傳輸已中斷：Pi 離線，且 %s 之後沒有收到新資料。已傳的 %s（%d 個檔案）保留在 NAS，Pi 重新連線後會自動續傳。</div>' % (
+                esc(fmt_short(last.get("last_progress") or last["end"])), esc(R.hb(last["bytes"])), last["files"]))
+    else:
+        h.append('<div class="panel muted">尚無傳輸紀錄。等 Pi 第一次上傳後會顯示在這裡。</div>')
+    h.append("</div>")
+    h.append("<div id='livepanel'>%s</div>" % live_panel(data.get("live")))
+    # ---- totals
+    tot = [0, 0, 0, 0, 0.0, 0.0]
+    for t in daily.values():
+        tot = [a + b for a, b in zip(tot, t)]
+    allb = sum(s["bytes"] for s in ss); allf = sum(s["files"] for s in ss)
+    asb = sum(s["sb"] for s in ss); asms = sum(s["sms"] for s in ss)
+    # 統計: collapsible, collapsed by default; open state is kept in JS (statsOpen) across the periodic #live refresh
+    h.append(fold_start("statsfold", "<span class='fold-title'>統計</span> <small>近 %d 天 / 全部紀錄</small>" % days, stats_open)
+             + "<div class='grid g4'>")
+    for k, v, sub in (("傳輸次數", "%d" % tot[0], "全部 %d" % len(ss)),
+                      ("連線總時間", hd_zh(tot[1]), "全部 %s" % hd_zh(sum(s["dur"] for s in ss))),
+                      ("上傳資料量", R.hb(tot[3]), "全部 %s" % R.hb(allb)),
+                      ("平均速度", speed_txt(R.avg_speed(tot[4], tot[5])), "全部 %s · %d 檔" % (speed_txt(R.avg_speed(asb, asms)), allf))):
+        h.append('<div class="panel"><div class="k">%s</div><div class="v">%s</div><div class="muted">%s</div></div>' % (esc(k), esc(v), esc(sub)))
+    h.append("</div>" + FOLD_END)
+    # ---- recent sessions (collapsible, collapsed by default)
+    h.append(fold_start("recentfold", "<span class='fold-title'>最近傳輸</span> <small>最近 %d 筆</small>" % n, recent_open)
+             + ("<div class='panel wrap' style='padding:4px 6px'><table class='sess'><tr><th class='l'>時間 / 時長</th><th>資料量</th><th class='l'>完整度</th><th>平均速度</th><th class='l'>狀態</th>%s</tr>" % ("<th class='l'>Wi-Fi</th>" if wrows else "")))
+    for s in reversed(ss[-n:]):
+        wcol = ""
+        if wrows:
+            w = WF.upload_wifi(wrows, s["start"], s["end"])
+            wcol = "<td class='l'>%s</td>" % ("<span class='muted'>-</span>" if not w else esc(w["ssid"]) + (("<div class='muted'>平均 %d dBm</div>" % w["avg"]) if w["avg"] is not None else ""))
+        h.append("<tr><td class='l'>%s<div class='muted'>%s</div></td><td>%s<div class='muted'>%d 檔</div></td><td class='l'>%s</td><td>%s</td><td class='l'>%s</td>%s</tr>" % (
+            esc(fmt_short(s["start"])), esc(hd_zh(s["dur"])), esc(R.hb(s["bytes"])), s["files"], plan_cell(s), esc(speed_txt(s["speed"])), status_chip(s["status"]), wcol))
+    if not ss:
+        h.append("<tr><td colspan='6' class='l muted'>尚無紀錄</td></tr>")
+    h.append("</table></div>" + FOLD_END)
+    h.append(wifi_html(data, wifi_open))
+    # ---- daily
+    h.append("<h2>每日統計</h2><details class='panel'><summary>展開 %d 天明細與圖表</summary><div class='wrap'><table><tr><th class='l'>日期</th><th>次數</th><th>連線</th><th>檔案</th><th>資料量</th><th>平均速度</th></tr>" % days)
+    for d, t in reversed(list(daily.items())):
+        h.append("<tr><td class='l'>%s</td><td>%d</td><td>%s</td><td>%d</td><td>%s</td><td>%s</td></tr>" % (d, t[0], esc(hd_zh(t[1])), t[2], esc(R.hb(t[3])), esc(speed_txt(R.avg_speed(t[4], t[5])))))
+    h.append("</table></div>" + chart_svg(daily) + "</details>")
+    return "".join(h)
+
+
+# ---------------------------------------------------------------- Wi-Fi history
+def _sig(v): return "-" if v is None else "%d dBm" % round(v)
+
+def wifi_chart_svg(rows):
+    if not rows:
+        return ""
+    t1 = rows[-1]["t"]; t0 = t1 - 24 * 3600
+    pts = [r for r in rows if r["t"] >= t0]
+    if len(pts) < 1:
+        return ""
+    W, H, L, Bm, T = 760, 240, 60, 44, 14
+    pw, ph = W - L - 20, H - Bm - T
+    span = max(t1 - t0, 1)
+    top, bot = -20, -100          # dBm range shown
+    def X(t): return L + pw * (t - t0) / span
+    def Y(v):
+        v = max(bot, min(top, v)); return T + ph * (top - v) / (top - bot)
+    out = ['<svg viewBox="0 0 %d %d" width="100%%" role="img" aria-label="Wi-Fi 訊號強度（最近 24 小時資料）" class="chart">' % (W, H)]
+    # disconnected / gap shading
+    segs = WF.segments(pts)
+    for sg in segs:
+        if sg["kind"] in ("disc", "gap"):
+            x0, x1 = X(max(sg["start"], t0)), X(sg["end"])
+            out.append('<rect class="%s" x="%.1f" y="%d" width="%.1f" height="%d"><title>%s %s – %s</title></rect>' % (
+                "wb" if sg["kind"] == "disc" else "wg", x0, T, max(x1 - x0, 2), ph, "斷線" if sg["kind"] == "disc" else "無紀錄",
+                esc(fmt_short(sg["start"])), esc(fmt_short(sg["end"]))))
+    for v in (-30, -50, -67, -80, -90):
+        y = Y(v)
+        out.append('<line class="gl" x1="%d" y1="%.1f" x2="%d" y2="%.1f"/>' % (L, y, L + pw, y))
+        out.append('<text class="ax" x="%d" y="%.1f" font-size="11" text-anchor="end">%d dBm</text>' % (L - 6, y + 4, v))
+    for i in range(5):
+        t = t0 + span * i / 4
+        out.append('<text class="ax" x="%.1f" y="%d" font-size="10" text-anchor="%s">%s</text>' % (
+            X(t), H - Bm + 16, "start" if i == 0 else ("end" if i == 4 else "middle"), esc(time.strftime("%m-%d %H:%M", time.localtime(t)))))
+    line = []; prev = None
+    for r in pts:
+        if r["ssid"] == "-" or r["sig"] is None:
+            if len(line) > 1:
+                out.append('<polyline class="wl" points="%s"/>' % " ".join("%.1f,%.1f" % p for p in line))
+            line = []
+            if r["ssid"] == "-":
+                out.append('<path class="wx" d="M%.1f %.1f l8 8 m-8 0 l8 -8" stroke="var(--bad)" stroke-width="2"><title>%s 斷線</title></path>' % (
+                    X(r["t"]) - 4, T + ph - 10, esc(fmt_short(r["t"]))))
+            prev = r; continue
+        if prev is not None and r["t"] - prev["t"] > WF.GAP_S and len(line) > 1:
+            out.append('<polyline class="wl" points="%s"/>' % " ".join("%.1f,%.1f" % p for p in line)); line = []
+        line.append((X(r["t"]), Y(r["sig"])))
+        prev = r
+    if len(line) > 1:
+        out.append('<polyline class="wl" points="%s"/>' % " ".join("%.1f,%.1f" % p for p in line))
+    for r in pts:
+        if r["ssid"] != "-" and r["sig"] is not None:
+            out.append('<circle class="wd" cx="%.1f" cy="%.1f" r="2.6"><title>%s %s %d dBm，NAS %s</title></circle>' % (
+                X(r["t"]), Y(r["sig"]), esc(fmt_short(r["t"])), esc(r["ssid"]), r["sig"], "可連" if r["nas"] == "up" else "不可連"))
+    ly = H - 6
+    out.append('<line class="wl" x1="%d" y1="%d" x2="%d" y2="%d"/><text class="ax" x="%d" y="%d" font-size="11">訊號強度</text>' % (L, ly - 4, L + 20, ly - 4, L + 25, ly))
+    out.append('<rect class="wb" x="%d" y="%d" width="16" height="10"/><text class="ax" x="%d" y="%d" font-size="11">斷線</text>' % (L + 95, ly - 9, L + 115, ly))
+    out.append('<rect class="wg" x="%d" y="%d" width="16" height="10"/><text class="ax" x="%d" y="%d" font-size="11">無紀錄（Pi 關機或記錄停止）</text>' % (L + 160, ly - 9, L + 180, ly))
+    out.append("</svg>")
+    return "".join(out)
+
+
+def wifi_html(data, wifi_open=False):
+    rows = data.get("wifi") or []
+    # collapsible, collapsed by default
+    h = [fold_start("wififold", "<span class='fold-title'>Wi-Fi</span> <small>Pi 每次連上的 SSID 與訊號強度</small>", wifi_open)]
+    if not rows:
+        h.append("<div class='panel muted'>尚無資料（Pi 下次連上會帶回）</div>" + FOLD_END)
+        return "".join(h)
+    segs = WF.segments(rows)
+    last = rows[-1]
+    h.append("<div class='panel'><div class='grid g4'>"
+             "<div><div class='k'>最後紀錄</div><div class='v' style='font-size:15px'>%s</div></div>"
+             "<div><div class='k'>當時 SSID</div><div class='v' style='font-size:15px'>%s</div></div>"
+             "<div><div class='k'>訊號</div><div class='v' style='font-size:15px'>%s</div></div>"
+             "<div><div class='k'>NAS</div><div class='v' style='font-size:15px'>%s</div></div></div></div>" % (
+                 esc(fmt_short(last["t"])), esc("斷線（未連上 Wi-Fi）" if last["ssid"] == "-" else last["ssid"]),
+                 esc(_sig(last["sig"])), "可連" if last["nas"] == "up" else "不可連"))
+    h.append(wifi_chart_svg(rows))
+    h.append("<div class='panel wrap' style='padding:4px 6px;margin-top:10px'><table class='sess'><tr><th class='l'>開始 / 結束</th><th class='l'>SSID</th><th>時長</th><th>訊號 最小 / 平均 / 最大</th><th class='l'>NAS</th></tr>")
+    for sg in reversed(segs[-60:]):
+        if sg["kind"] == "conn":
+            name = esc(sg["ssid"])
+            sig = "%s / %s / %s" % (_sig(sg["sig_min"]), _sig(sg["sig_avg"]), _sig(sg["sig_max"]))
+        elif sg["kind"] == "disc":
+            name = "<span class='chip bad'>斷線</span>"; sig = "-"
+        else:
+            name = "<span class='chip'>無紀錄</span>"; sig = "-"
+        if sg["kind"] == "gap":
+            nas = "-"
+        elif sg["nas_down"] == 0:
+            nas = "<span class='chip ok'>可連</span>"
+        elif sg["nas_up"] == 0:
+            nas = "<span class='chip bad'>不可連</span>"
+        else:
+            nas = "<span class='chip warn'>部分時段不可連</span>"
+        end = esc(fmt_short(sg["end"])) + ("（最後紀錄）" if sg["open"] else "")
+        h.append("<tr><td class='l'>%s<div class='muted'>至 %s</div></td><td class='l'>%s</td><td>%s</td><td>%s</td><td class='l'>%s</td></tr>" % (
+            esc(fmt_short(sg["start"])), end, name, esc(hd_zh(sg["dur"])), esc(sig), nas))
+    h.append("</table></div>")
+    h.append("<p class='muted'>Pi 每 15 秒檢查一次 Wi-Fi，SSID 或 NAS 連線狀態改變時記一筆，平常每 5 分鐘記一次；紀錄在 Pi 下次連上 NAS 時帶回。時間是 Pi 的時鐘（離線時可能略有誤差）。共 %d 筆紀錄。</p>" % len(rows))
+    h.append(FOLD_END)
+    return "".join(h)
+
+
+# ---------------------------------------------------------------- lock chime gallery
+ZH_TITLES = {
+    "ff-victory-fanfare": "太空戰士 戰鬥勝利", "mario-coin": "瑪利歐 金幣", "mario-1up": "瑪利歐 1UP", "mario-power-up": "瑪利歐 變大蘑菇",
+    "zelda-secret": "薩爾達 發現秘密", "zelda-navi-hey": "薩爾達 導航妖精 Hey!", "pokemon-fanfare": "寶可夢 捕獲成功", "sonic-ring": "音速小子 金環",
+    "pacman-waka-waka": "小精靈 Waka Waka", "metal-gear-solid-alert": "潛龍諜影 發現敵人 !", "street-fighter-hadouken": "快打旋風 波動拳",
+    "mortal-kombat-finish-him": "真人快打 Finish Him", "star-wars-lightsaber-on": "星際大戰 光劍啟動", "netflix-intro": "Netflix 開場",
+    "windows-98-tada": "Windows 98 Tada", "intel-inside": "Intel Inside", "mac-startup": "Mac 開機音", "playstation-trophy": "PlayStation 獎盃",
+    "viper-alarm-armed": "Viper 警報器 設防", "among-us-lock-door": "Among Us 鎖門",
+    "sample-ding": "範例：叮", "sample-three-notes": "範例：三個音",
+}
+
+def pretty_name(fn):
+    stem = os.path.splitext(fn)[0]
+    if stem in ZH_TITLES: return ZH_TITLES[stem]
+    return " ".join(w[:1].upper() + w[1:] for w in stem.replace("_", " ").replace("-", " ").split())
+
+def readme_descriptions():
+    """Parse '<file>.wav  4.34s  374 KB  description' lines from the folder's README.txt (best effort)."""
+    out = {}
+    try:
+        with open(os.path.join(CH.CHIME_DIR, "README.txt"), encoding="utf-8", errors="replace") as f:
+            for line in f:
+                m = re.match(r"^(\S+\.(?:wav|mp3|m4a|aac|ogg|flac))\s+[\d.]+s\s+\d+\s*KB\s+(.+?)\s*$", line)
+                if m: out[m.group(1)] = m.group(2)
+    except OSError:
+        pass
+    return out
+
+def hue_of(name): return sum(ord(c) * (i + 3) for i, c in enumerate(name)) % 360
+
+def applied_html(st, local_ok=True):
+    sel = st["selected"]
+    if not sel:
+        return "<div class='muted'>尚未套用任何音效</div>"
+    if st["state"] == "installed":
+        sync = "<span class='chip ok'>已安裝在 Pi（%s）</span>" % esc(fmt_ts(st["installed_at"]))
+    else:
+        sync = "<span class='chip warn'>等待 Pi 下載</span> <span class='muted'>teslausb 下次連上 NAS 時下載，存檔結束後安裝</span>"
+    return ("<div class='applied' data-src='/chime/active.wav?v=%s'><button class='pbtn' type='button' aria-label='試聽目前套用的音效'><span class='ic-play'>▶</span><span class='ic-stop'>■</span></button>"
+            "<div class='meta'><div class='k'>目前套用的鎖車音效</div><div class='name'>已套用：%s（%s）%s</div>"
+            "<div class='muted'>%s · %s · %.1f 秒 · 套用於 %s</div><div style='margin-top:6px'>%s</div>"
+            "<div class='bar-wrap' style='margin-top:8px'><div class='bar-fill'></div></div></div></div>") % (
+                esc(sel["applied_at"]), esc(pretty_name(sel["name"])), esc(sel.get("volume_label") or "原音量"), " <span class='chip'>已轉檔</span>" if sel.get("converted") else "",
+                esc(sel["name"]), esc("單聲道" if sel.get("channels") == 1 else "立體聲"), sel.get("duration") or 0, esc(fmt_ts(sel["applied_at"])), sync)
+
+
+VOL_CHOICES = [(-6, "-6 dB（小聲很多）"), (-5, "-5 dB"), (-4, "-4 dB"), (-3, "-3 dB（小聲一些）"), (-2, "-2 dB"), (-1, "-1 dB"),
+               (0, "0 dB（原音量）"),
+               (1, "+1 dB"), (2, "+2 dB"), (3, "+3 dB（大聲一些）"), (4, "+4 dB"), (5, "+5 dB"), (6, "+6 dB（大聲很多）")]
+
+def vol_html(f, sel_value="0"):
+    if f["verdict"] == "invalid":
+        return ""
+    if not CH.FFMPEG:
+        return ""
+    opts = "".join("<option value='%d'%s>%s</option>" % (db, " selected" if str(db) == sel_value else "", esc(t)) for db, t in VOL_CHOICES)
+    opts += "<option value='max'%s>標準化到最大（峰值約 -1 dB）</option>" % (" selected" if sel_value == "max" else "")
+    return ("<div class='vol'><div class='vrow'><span class='muted'>音量</span>"
+            "<select class='vsel' aria-label='音量'>%s</select>"
+            "<button class='abtn' type='button' data-vprev>試聽此音量</button></div>"
+            "<div class='vprev' hidden><button class='pbtn' type='button' aria-label='播放此音量的試聽'><span class='ic-play'>▶</span><span class='ic-stop'>■</span></button>"
+            "<div class='vinfo'></div></div>"
+            "<div class='desc vmsg'></div></div>") % opts
+
+
+def chime_section(local):
+    if not local:
+        return "<h2>鎖車音效</h2><div class='panel muted'>只有在 NAS 本機執行時才能選擇鎖車音效。</div>"
+    st = CH.status(); files = CH.list_files()
+    sel = st["selected"]
+    h = ["<h2>鎖車音效 <small>點圓形按鈕試聽，再按「套用」</small></h2>"]
+    h.append("<div class='panel' id='applied'>%s</div>" % applied_html(st))
+    h.append("<div class='msg' id='chimemsg' role='status'></div>")
+    if files is None:
+        h.append("<div class='err'>讀不到音效資料夾 %s</div>" % esc(CH.CHIME_DIR))
+        return "".join(h)
+    desc = readme_descriptions()
+    h.append("<div class='banner' id='newfiles'>資料夾內容有變動，點這裡重新載入音效清單</div>")
+    h.append("<div class='toolbar'><input id='q' type='search' placeholder='搜尋音效（例如 瑪利歐、fanfare）' autocomplete='off'><span class='muted' id='cnt'>%d 個</span></div>" % len(files))
+    h.append("<div class='gallery' id='gallery'>")
+    for f in files:
+        fn = f["name"]
+        is_act = bool(sel and sel["name"] == fn)
+        meta = ["<span class='chip'>%s</span>" % esc(("%.1f 秒" % f["duration"]) if f["duration"] is not None else "-"), "<span class='chip'>%s</span>" % esc(R.hb(f["size"]))]
+        if f["rate"]:
+            meta.append("<span class='chip'>%s</span>" % esc("%.1f kHz %s" % (f["rate"] / 1000.0, "單聲道" if f["channels"] == 1 else "立體聲")))
+        if f["verdict"] == "ok":
+            btn = "<button class='abtn primary' type='button' data-apply='%s' data-convert='0'>套用為鎖車音效</button>" % esc(fn)
+        elif f["verdict"] == "convertible":
+            meta.append("<span class='chip warn'>需轉檔</span>")
+            btn = "<button class='abtn' type='button' data-apply='%s' data-convert='1'>轉檔並套用</button>" % esc(fn)
+        else:
+            meta.append("<span class='chip bad'>格式不符</span>")
+            btn = ""
+        note = ("；".join(f["notes"])) if f["verdict"] != "ok" and f["notes"] else ""
+        h.append("<div class='chime%s' data-name='%s' data-src='/chime/audio?name=%s' data-search='%s' style='--h:%d'>"
+                 "<div class='row'><button class='pbtn' type='button' aria-label='試聽 %s'><span class='ic-play'>▶</span><span class='ic-stop'>■</span></button>"
+                 "<div class='info'><div class='title'>%s</div><div class='fn'>%s</div></div></div>"
+                 "<div class='meta'>%s</div>%s%s"
+                 "<div class='bar-wrap'><div class='bar-fill'></div></div>"
+                 "<div class='act'><span class='tag vtag' style='visibility:%s'>目前套用%s</span>%s</div>%s</div>" % (
+                     " active" if is_act else "", esc(fn), esc(urllib.parse.quote(fn)), esc((fn + " " + pretty_name(fn) + " " + desc.get(fn, "")).lower()), hue_of(fn),
+                     esc(pretty_name(fn)), esc(pretty_name(fn)), esc(fn), "".join(meta),
+                     ("<div class='desc'>%s</div>" % esc(desc[fn])) if fn in desc else "",
+                     ("<div class='desc' style='color:var(--warn)'>%s</div>" % esc(note)) if note else "",
+                     "visible" if is_act else "hidden", ("（%s）" % esc(sel.get("volume_label"))) if (is_act and sel and sel.get("volume_mode") not in (None, "orig")) else "", btn, vol_html(f, (sel.get("volume_value") or "0") if (is_act and sel) else "0")))
+    if not files:
+        h.append("<div class='panel muted'>資料夾是空的</div>")
+    h.append("</div>")
+    h.append("<p class='muted'>把 .wav 檔放進 NAS 的 <b>%s</b>（SMB 共用 video → TeslaLockChimes）即可。Tesla 需要 PCM 16-bit WAV、≤ 1 MB、≤ 約 5 秒；"
+             "mp3 / m4a / ogg / flac 可用「轉檔並套用」。車內設定：玩具箱 → Boombox → 鎖車音效 → USB。</p>" % esc(CH.CHIME_DIR))
+    names = json.dumps([f["name"] for f in files], ensure_ascii=False).replace("</", "<\\/")
+    h.append("<script>window.__CHIMES=%s;</script>" % names)
+    return "".join(h)
+
+
+JS = r"""
+(function(){
+var player=new Audio(); player.preload='auto'; var cur=null;
+function $(s,r){return (r||document).querySelector(s)}
+function $$(s,r){return Array.prototype.slice.call((r||document).querySelectorAll(s))}
+function say(t,cls){var m=$('#chimemsg'); if(m){m.textContent=t||''; m.className='msg'+(cls?' '+cls:'');}}
+function bar(el,p){var b=el&&$('.bar-fill',el); if(b)b.style.width=(p*100).toFixed(1)+'%'}
+function stopAll(){try{player.pause()}catch(e){} if(cur){cur.classList.remove('playing'); bar(cur,0);} cur=null;}
+function toggle(el){
+  if(cur===el){stopAll();return;}
+  stopAll(); cur=el; el.classList.add('playing'); say('');
+  player.src=el.getAttribute('data-src');
+  var p; try{p=player.play()}catch(e){p=null}
+  if(p&&p.catch)p.catch(function(e){ if(cur===el){stopAll(); say('無法播放：'+(e&&e.message?e.message:e),'bad');} });
+}
+player.addEventListener('ended',stopAll);
+player.addEventListener('error',function(){ if(cur){stopAll(); say('無法載入這個音效檔','bad');} });
+player.addEventListener('timeupdate',function(){ if(cur&&player.duration>0)bar(cur,player.currentTime/player.duration); });
+document.addEventListener('click',function(ev){
+  var t=ev.target; if(!t.closest)return;
+  var pb=t.closest('.pbtn'); if(pb){var host=pb.closest('[data-src]'); if(host)toggle(host); return;}
+  var ab=t.closest('[data-apply]'); if(ab)applyChime(ab);
+});
+function fmtT(s){try{return new Date(s*1000).toLocaleString('zh-TW',{timeZone:'Asia/Taipei',hour12:false})}catch(e){return ''+s}}
+function applyChime(b){
+  var name=b.getAttribute('data-apply'), conv=b.getAttribute('data-convert')==='1';
+  var nice=$('.title',b.closest('.chime')); nice=nice?nice.textContent:name;
+  var card=b.closest('.chime'), vs=$('.vsel',card), vtxt=vs?'（'+vlabel(vs.value)+'）':'';
+  if(!window.confirm('套用「'+nice+'」'+vtxt+'為鎖車音效？\nPi 會在下次連上 NAS 時下載並安裝。'))return;
+  var body={name:name,convert:conv}; var vb=vbody(card); for(var k in vb)body[k]=vb[k];
+  b.disabled=true; say('套用中…');
+  fetch('/api/chime/apply',{method:'POST',headers:{'Content-Type':'application/json','X-Chime-Apply':'1'},body:JSON.stringify(body)})
+  .then(function(r){return r.json().then(function(j){return [r.ok,j]})})
+  .then(function(x){b.disabled=false; if(x[0]){say('已套用，等待 Pi 下次連線時安裝。','ok'); refreshChime();} else say('套用失敗：'+(x[1].error||'error'),'bad');})
+  .catch(function(e){b.disabled=false; say('套用失敗：'+e,'bad')});
+}
+function esc(s){return String(s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+function refreshChime(){
+  return fetch('/api/chime',{cache:'no-store'}).then(function(r){return r.json()}).then(function(st){
+    var sel=st.selected, names=(st.files||[]).map(function(f){return f.name});
+    $$('.chime').forEach(function(c){
+      var on=!!sel&&c.getAttribute('data-name')===sel.name; c.classList.toggle('active',on);
+      var tg=$('.tag',c); if(tg){tg.style.visibility=on?'visible':'hidden'; if(on)tg.textContent='目前套用'+(sel.volume_mode&&sel.volume_mode!=='orig'?'（'+sel.volume_label+'）':'');}
+    });
+    var box=$('#applied'); var playingActive=cur&&box&&box.contains(cur);
+    if(box&&!playingActive){
+      if(!sel){box.innerHTML='<div class="muted">尚未套用任何音效</div>';}
+      else{
+        var sync=st.state==='installed'?'<span class="chip ok">已安裝在 Pi（'+esc(fmtT(st.installed_at))+'）</span>':'<span class="chip warn">等待 Pi 下載</span> <span class="muted">teslausb 下次連上 NAS 時下載，存檔結束後安裝</span>';
+        var el=$('.chime[data-name="'+sel.name.replace(/"/g,'\\"')+'"] .title'); var nice=el?el.textContent:sel.name;
+        box.innerHTML='<div class="applied" data-src="/chime/active.wav?v='+sel.applied_at+'"><button class="pbtn" type="button" aria-label="試聽目前套用的音效"><span class="ic-play">▶</span><span class="ic-stop">■</span></button><div class="meta"><div class="k">目前套用的鎖車音效</div><div class="name">已套用：'+esc(nice)+'（'+esc(sel.volume_label||'原音量')+'）'+(sel.converted?' <span class="chip">已轉檔</span>':'')+'</div><div class="muted">'+esc(sel.name)+' · '+(sel.channels===1?'單聲道':'立體聲')+' · '+(sel.duration||0).toFixed(1)+' 秒 · 套用於 '+esc(fmtT(sel.applied_at))+'</div><div style="margin-top:6px">'+sync+'</div><div class="bar-wrap" style="margin-top:8px"><div class="bar-fill"></div></div></div></div>';
+      }
+    }
+    var old=(window.__CHIMES||[]).join('\n'), now=names.join('\n'); var nb=$('#newfiles'); if(nb)nb.style.display=(old!==now)?'block':'none';
+  });
+}
+/* volume: preview the chime at the selected volume (temp file); Apply uses the same selector */
+function vpost(url,body){
+  return fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-Chime-Apply':'1'},body:JSON.stringify(body)})
+    .then(function(r){return r.json().then(function(j){return [r.ok,j]})});
+}
+function fdb(x){return (x===null||x===undefined)?'?':((x>0?'+':'')+(+x).toFixed(1)+' dB')}
+function vlabel(v){return v==='max'?'標準化到最大':(parseFloat(v)>0?'+'+v+' dB':v+' dB');}
+function vbody(card){var s=$('.vsel',card); var body={}; if(!s)return body; if(s.value==='max')body.normalize=true; else body.gain=parseFloat(s.value); return body;}
+document.addEventListener('click',function(ev){
+  var t=ev.target; if(!t.closest)return;
+  var pb=t.closest('[data-vprev]');
+  if(pb){
+    var box=pb.closest('.vol'), card=pb.closest('.chime'), msg=$('.vmsg',box);
+    var body=vbody(card); body.name=card.getAttribute('data-name');
+    var lab=vlabel($('.vsel',box).value);
+    pb.disabled=true; msg.textContent='處理中…';
+    vpost('/api/chime/volume/preview',body).then(function(x){
+      pb.disabled=false;
+      if(!x[0]){msg.textContent='失敗：'+(x[1].error||'error'); return;}
+      var r=x[1], pv=$('.vprev',box); msg.textContent='';
+      if(cur&&pv.contains(cur))stopAll();
+      pv.hidden=false; pv.setAttribute('data-src','/chime/preview.wav?id='+r.id);
+      $('.vinfo',pv).innerHTML='試聽：'+esc(lab)+' · 峰值 '+esc(fdb(r.peak_before))+' → '+esc(fdb(r.peak_after))+(r.limited?'（已限制峰值，避免破音）':'')+'<br>按「套用」即以這個音量套用';
+      toggle(pv);
+    }).catch(function(e){pb.disabled=false; msg.textContent='失敗：'+e;});
+  }
+});
+document.addEventListener('change',function(ev){
+  var s=ev.target; if(!s.classList||!s.classList.contains('vsel'))return;
+  var box=s.closest('.vol'), pv=$('.vprev',box);
+  if(cur&&pv.contains(cur))stopAll();
+  pv.hidden=true; $('.vmsg',box).textContent='';
+});
+var nb=$('#newfiles'); if(nb)nb.addEventListener('click',function(){location.reload()});
+var q=$('#q'); if(q)q.addEventListener('input',function(){
+  var v=q.value.trim().toLowerCase(), n=0;
+  $$('.chime').forEach(function(c){var ok=!v||c.getAttribute('data-search').indexOf(v)>=0; c.style.display=ok?'':'none'; if(ok)n++;});
+  var cnt=$('#cnt'); if(cnt)cnt.textContent=n+' 個';
+});
+/* Collapsible sections 統計 / 最近傳輸 / Wi-Fi: collapsed by default on every page load. Each chosen state lives here (not in
+   the replaced DOM), is sent with /fragment/live so the refreshed fragment is rendered in that state (no flash), and is
+   re-applied after every refresh. Each section is independent. */
+var foldOpen={statsfold:false, recentfold:false, wififold:false}, foldParam={statsfold:'stats', recentfold:'recent', wififold:'wifi'};
+function applyFolds(){for(var id in foldOpen){var d=document.getElementById(id); if(d&&live.contains(d)&&d.open!==foldOpen[id])d.open=foldOpen[id];}}
+/* periodic refresh: only the status/session area and the badges; the gallery and the player are never replaced */
+var live=$('#live'), pulse=$('#pulse'), stamp=$('#stamp'), busy=false, lastFull=0, lastEv=0, lastSig=null;
+live.addEventListener('toggle',function(ev){var d=ev.target; if(d&&d.id&&Object.prototype.hasOwnProperty.call(foldOpen,d.id)&&d.open!==foldOpen[d.id])foldOpen[d.id]=d.open;},true);
+function pad(n){return n<10?'0'+n:''+n}
+function tick(){
+  if(busy||document.hidden)return; busy=true;
+  var qs=(location.search||'').replace(/^\?/,'');
+  for(var fid in foldOpen){if(foldOpen[fid])qs+=(qs?'&':'')+foldParam[fid]+'=1';}
+  fetch('/fragment/live'+(qs?'?'+qs:''),{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error(r.status);return r.text()})
+  .then(function(t){
+    var open=$$('details',live).map(function(d){return d.open});
+    live.innerHTML=t; lastFull=Date.now(); $$('details',live).forEach(function(d,i){if(open[i])d.open=true;});
+    applyFolds();
+    var d=new Date(); if(stamp)stamp.textContent='更新於 '+pad(d.getHours())+':'+pad(d.getMinutes())+':'+pad(d.getSeconds());
+    if(pulse)pulse.className='pulse';
+    return refreshChime();
+  }).catch(function(){if(pulse)pulse.className='pulse stale'; if(stamp)stamp.textContent='無法更新，稍後重試';})
+  .then(function(){busy=false});
+}
+/* push channel (Server-Sent Events): the live panel is replaced in place about once a second while an upload runs; the browser
+   reconnects by itself. /fragment/live polling stays as the fallback (every 3 s while no event arrived, otherwise every 10 s). */
+function streamOK(){return Date.now()-lastEv<25000}
+function startStream(){
+  if(!window.EventSource)return;
+  var es; try{es=new EventSource('/api/stream')}catch(e){return}
+  es.addEventListener('live',function(ev){
+    var d; try{d=JSON.parse(ev.data)}catch(e){return}
+    lastEv=Date.now();
+    var lp=$('#livepanel'); if(lp&&typeof d.html==='string')lp.innerHTML=d.html;
+    var t=new Date(); if(stamp)stamp.textContent='更新於 '+pad(t.getHours())+':'+pad(t.getMinutes())+':'+pad(t.getSeconds())+'（即時）';
+    if(pulse)pulse.className='pulse';
+    var sg=JSON.stringify(d.sig); if(lastSig!==null&&sg!==lastSig)tick(); lastSig=sg;
+  });
+  es.onerror=function(){if(pulse&&!streamOK())pulse.className='pulse stale'};
+}
+startStream();
+setInterval(function(){if(!streamOK()||Date.now()-lastFull>10000)tick()},3000);
+document.addEventListener('visibilitychange',function(){if(!document.hidden)tick()});
+})();
+"""
+
+
+
+CONTROL_CSS = """
+.ctrl-card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px;margin:14px 0}
+.ctrl-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.ctrl-head h2{margin:0;font-size:15px}
+.ctrl-badges{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12px}
+.badge{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;font-weight:600;font-size:12px;border:1px solid var(--line)}
+.badge.on{background:rgba(34,197,94,.14);color:#22c55e;border-color:rgba(34,197,94,.35)}
+.badge.off{background:rgba(148,163,184,.14);color:var(--muted)}
+.badge.warn{background:rgba(245,158,11,.15);color:#f59e0b;border-color:rgba(245,158,11,.35)}
+.ctrl-actions{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+.cbtn{appearance:none;border:1px solid var(--line);background:var(--bg);color:var(--ink);padding:7px 12px;border-radius:9px;font-size:13px;font-weight:600;cursor:pointer}
+.cbtn:hover{border-color:var(--accent)}
+.cbtn.danger{border-color:rgba(239,68,68,.45);color:#ef4444}
+.cbtn.primary{background:var(--accent);color:#fff;border-color:var(--accent)}
+.cbtn.sm{padding:3px 8px;font-size:12px}
+.ctrl-list{width:100%;border-collapse:collapse;font-size:12px;margin-top:6px}
+.ctrl-list td,.ctrl-list th{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left}
+.ctrl-msg{font-size:12px;color:var(--muted);margin-top:6px;min-height:16px}
+"""
+
+def control_section(ctrl):
+    if ctrl is None:
+        return ""
+    d = ctrl.get_daemon_status()
+    p = ctrl.get_pause()
+    cmds = ctrl.list_commands(limit=12)
+    excls = ctrl.list_excludes()
+    online_cls = "on" if d.get("connected") else "off"
+    online_txt = "Pi Daemon 在線" if d.get("connected") else "Pi Daemon 離線"
+    meta_parts = []
+    if d.get("current_ssid"):
+        meta_parts.append("Wi-Fi: %s" % esc(d["current_ssid"]))
+    if d.get("signal_dbm") is not None:
+        meta_parts.append("%s dBm" % esc(d["signal_dbm"]))
+    if d.get("last_seen"):
+        meta_parts.append("最後回報 %s" % esc(ago(d["last_seen"])))
+    meta_html = ("<span class='muted'> · " + " · ".join(meta_parts) + "</span>") if meta_parts else ""
+    paused = bool(p.get("paused"))
+    pause_badge = "<span class='badge warn'>已暫停上傳（下次連線也不傳）</span>" if paused else "<span class='badge on'>允許上傳</span>"
+    toggle_label = "清除暫停（恢復下次連線自動上傳）" if paused else "暫停上傳（下次連線也不傳）"
+
+    cmd_rows = []
+    for c in cmds:
+        cmd_rows.append("<tr><td><code>%s</code></td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
+            esc(c["id"][:8]), esc(c["type"]), esc(c["status"]), esc(fmt_short(c["created_at"]))
+        ))
+    cmd_table = ("<table class='ctrl-list'><thead><tr><th>ID</th><th>指令</th><th>狀態</th><th>時間</th></tr></thead><tbody>%s</tbody></table>" % "".join(cmd_rows)) if cmd_rows else "<div class='muted'>尚無指令紀錄</div>"
+
+    excl_rows = []
+    for e in excls:
+        excl_rows.append("<tr><td><code>%s</code></td><td>%s</td><td><button class='cbtn sm' onclick=\"ctrlRemoveExclude('%s','%s')\">移除</button></td></tr>" % (
+            esc(e["key"]), esc(e.get("reason") or ("含 Pi 實刪" if e.get("delete_from_pi") else "僅排除")),
+            esc(e["category"]), esc(e["event_id"])
+        ))
+    excl_table = ("<table class='ctrl-list'><thead><tr><th>事件</th><th>說明</th><th>操作</th></tr></thead><tbody>%s</tbody></table>" % "".join(excl_rows)) if excl_rows else "<div class='muted'>目前沒有排除上傳的事件</div>"
+
+    pending_n = ctrl.pending_command_count()
+    return (
+        "<section class='ctrl-card' id='ctrl-panel'>"
+        "<div class='ctrl-head'><h2>🎛️ 上傳控制 &amp; Pi 連線</h2>"
+        "<div class='ctrl-badges'><span class='badge %s'>%s</span>%s%s</div></div>"
+        "<div class='ctrl-actions'>"
+        "<button class='cbtn %s' onclick='ctrlSetPause(%s,false,false)'>%s</button>"
+        "<button class='cbtn danger' onclick='ctrlSetPause(true,true,false)'>立即中斷上傳</button>"
+        "<button class='cbtn' onclick='ctrlSetPause(false,false,true)'>立即重啟上傳</button>"
+        "</div>"
+        "<div class='ctrl-msg' id='ctrl-msg'></div>"
+        "%s%s</div></div></details>"
+        "%s%s</div></div></details>"
+        "</section>"
+    ) % (
+        online_cls, online_txt, pause_badge, meta_html,
+        "primary" if paused else "", "false" if paused else "true", toggle_label,
+        fold_start("f-cmds", "<span>📋 待執行／最近指令（待處理 %d 筆）</span>" % pending_n, False), cmd_table,
+        fold_start("f-excl", "<span>🚫 排除上傳清單（%d 件）</span>" % len(excls), False), excl_table,
+    )
+
+CONTROL_JS = """
+function ctrlApi(path, body){
+  var msg=document.getElementById('ctrl-msg');
+  if(msg) msg.textContent='處理中...';
+  return fetch(path, {
+    method:'POST',
+    headers:{'Content-Type':'application/json','X-TeslaUSB-UI':'1'},
+    body: JSON.stringify(body||{})
+  }).then(function(r){ return r.json().then(function(d){ return {ok:r.ok, d:d}; }); })
+    .then(function(res){
+      if(!res.ok){ if(msg) msg.textContent='失敗：'+(res.d.error||'unknown'); return; }
+      if(msg) msg.textContent='已更新';
+      location.reload();
+    }).catch(function(e){ if(msg) msg.textContent='連線錯誤：'+e; });
+}
+function ctrlSetPause(paused, interruptNow, resumeNow){
+  ctrlApi('/web/control/pause', {paused:paused, interrupt_now:interruptNow, resume_now:resumeNow});
+}
+function ctrlRemoveExclude(cat, ev){
+  ctrlApi('/web/control/exclude/remove', {category:cat, event_id:ev});
+}
+"""
+
+def page(data, days, n, local=False, ctrl=None):
+    return ("<!doctype html><html lang='zh-Hant'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'><meta name='color-scheme' content='dark light'>"
+            "<meta name='theme-color' content='#0b0f14'><title>TeslaUSB 監控</title><style>%s</style></head><body><main>"
+            "<header class='top'><div><h1>🚗 TeslaUSB 監控</h1><div class='sub'><span class='pulse' id='pulse'></span><span id='stamp'>更新於 %s</span> · 即時推送（斷線自動重連，備援每 3–10 秒輪詢）</div></div><nav class='nav'><a class='on' href='/'>監控</a><a href='/cam'>🎥 行車紀錄</a></nav></header>"
+            "%s<div id='live'>%s</div>%s%s"
+            "<footer>平均速度 = 上傳位元組 ÷ 實際傳資料的 rsync 連線時間（不含閒置與 0 位元組連線）；1 MB = 1048576 bytes。檔案數與資料量只算「完整傳完」的檔案（rsync 收完一個檔案才記錄，被中斷的那一個不算）；已在 NAS、只更新時間的檔案另外標示，不計入。完整度 = 傳輸前 Pi 預估要傳的資料（dry-run 清單）中已完整傳完的容量比例（只看容量，不看檔案數）。事件 = 一個 SentryClips 或 SavedClips 事件資料夾，事件內所有預計檔案都傳完才算完成。1 段 = 約一分鐘的影像，每個鏡頭各一個 mp4（同一資料夾內時間戳記 YYYY-MM-DD_HH-MM-SS 相同的檔案）；一個事件通常約有 10 段。不在事件資料夾內的片段（例如 RecentClips）另外以「＋N 段單獨片段」表示。event.json、thumb.png、event.mp4 只算檔案不算段。時間為台北時間。資料來源：%s。"
+            "此頁唯讀，只有「套用為鎖車音效」會寫入選擇（含所選音量；調整後的音效存在監控程式自己的資料夾，不會改動音效資料夾）。</footer>"
+            "</main><script>%s</script></body></html>") % (
+                CSS + MG.STORAGE_CSS + CONTROL_CSS, esc(time.strftime("%H:%M:%S")), control_section(ctrl), live_html(data, days, n), MG.storage_panel(CFG.state_dir()) if local else "", chime_section(local), esc(data["origin"]), JS + CONTROL_JS)
+
+
+def to_json(data):
+    ss = data["sessions"]
+    return dict(
+        generated=data["generated"], origin=data["origin"], error=data["error"], live=data.get("live"),
+        pi=dict(tailscale_online=data["online"], last_connect_mark=data["marks"]["connect"], last_disconnect_mark=data["marks"]["disconnect"]),
+        sessions=[dict(start=s["start"], end=s["end"], duration_s=s["dur"], connections=len(s["conns"]), files=s["files"], bytes=s["bytes"],
+                       transfer_s=round(s["sms"] / 1000.0, 3), avg_speed_MBps=None if s["speed"] is None else round(s["speed"], 3), status=s["status"],
+                       retimed_files=s.get("retimed", 0),
+                       plan=None if not s.get("plan") else dict(
+                           planned_files=s["plan"]["files"], planned_bytes=s["plan"]["bytes"],
+                           completed_files=s["plan"]["done_files"], completed_bytes=s["plan"]["done_bytes"],
+                           completion_pct_files=round(s["plan"]["pct_files"], 1), completion_pct_bytes=round(s["plan"]["pct_bytes"], 1),
+                           already_on_nas_retimed_files=s["plan"]["retimed"], plans=s["plan"]["plans"],
+                           planned_clips=s["plan"]["clips"], completed_clips=s["plan"]["done_clips"],
+                           planned_events=s["plan"]["events"], completed_events=s["plan"]["done_events"])) for s in ss],
+        daily=[dict(date=d, sessions=t[0], connected_s=t[1], files=t[2], bytes=t[3],
+                    avg_speed_MBps=None if R.avg_speed(t[4], t[5]) is None else round(R.avg_speed(t[4], t[5]), 3)) for d, t in data["daily"].items()])
+
+
+class H(BaseHTTPRequestHandler):
+    server_version = "teslausb-monitor"
+    sys_version = ""
+    protocol_version = "HTTP/1.1"          # keep-alive; every response below carries an exact Content-Length
+    timeout = 60                           # drop idle keep-alive connections
+    _head = False
+
+    def log_message(self, fmt, *a):
+        sys.stderr.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), fmt % a)); sys.stderr.flush()
+
+    def _send(self, code, body, ctype):
+        b = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(b)))
+        self.send_header("Cache-Control", "no-store"); self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        if not self._head: self.wfile.write(b)
+
+    def _send_file(self, path, ctype, cache, extra=None):
+        """Serve a file with HTTP Range support (Safari / iOS <audio> need 206 + Content-Range + Accept-Ranges)."""
+        try:
+            st = os.stat(path); size = st.st_size
+            rng = self.headers.get("Range")
+            start, end, code = 0, size - 1, 200
+            if rng and rng.startswith("bytes=") and size > 0:
+                a, _, b = rng[6:].split(",")[0].strip().partition("-")
+                if a == "" and b:
+                    start = max(0, size - int(b))
+                else:
+                    start = int(a); end = int(b) if b else size - 1
+                end = min(end, size - 1)
+                if start > end or start >= size:
+                    self.send_response(416); self.send_header("Content-Range", "bytes */%d" % size)
+                    self.send_header("Content-Length", "0"); self.end_headers(); return
+                code = 206
+            data = b""
+            if not self._head:
+                with open(path, "rb") as f:
+                    f.seek(start); data = f.read(end - start + 1)
+        except (OSError, ValueError):
+            self._send(404, "not found\n", "text/plain"); return
+        self.send_response(code)
+        self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(end - start + 1 if size else 0))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Cache-Control", cache)         # NOT no-store: iOS Safari refuses/aborts media served with it
+        self.send_header("Last-Modified", self.date_time_string(st.st_mtime))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if code == 206: self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+        for k, v in (extra or {}).items(): self.send_header(k, v)
+        self.end_headers()
+        if not self._head: self.wfile.write(data)
+
+    def _chime_ok(self):
+        return self.server.src.mode == "local"
+
+
+    def _manage_ok(self):
+        return self.server.src.mode == "local"
+
+    def _blocked_paths(self):
+        """Files of an upload that is running (or stalled) right now and not fully received yet."""
+        data = build(self.server.src, 14)
+        live = data.get("live") or {}
+        if live.get("state") not in ("running", "stalled"): return set(), False
+        for s in data["sessions"]:
+            if s["start"] == live.get("session_start"):
+                planned = s.get("_planned") or {}
+                done = set()
+                for c in s["conns"]:
+                    for name, size, carried in c.get("items", ()): done.add(name)
+                blocked = set(n for n in planned if n not in done)
+                cur = live.get("current") or {}
+                if cur.get("name"): blocked.add(cur["name"])
+                return blocked, True
+        return set(), True
+
+    def _manage_get(self, path):
+        base = self.server.state_dir
+        if not self._manage_ok():
+            self._send(404, "manage is only available on the NAS\n", "text/plain"); return
+        if path != "/api/storage":
+            # delete / trash feature is ON HOLD (2026-12-16): its code stays in manage.py but is not reachable
+            self._send(404, "not found\n", "text/plain"); return
+        if path == "/manage":
+            self._send(200, MG.manage_page(CSS, base), "text/html; charset=utf-8")
+        elif path == "/manage/storage":
+            self._send(200, MG.storage_panel(base, False), "text/html; charset=utf-8")
+        elif path == "/api/manage/list":
+            blocked, active = self._blocked_paths()
+            self._json(200, dict(events=MG.list_library(blocked), upload_active=active, blocked_files=len(blocked)))
+        elif path == "/api/manage/trash":
+            tb, tn = MG.trash_size()
+            self._json(200, dict(batches=MG.trash_list(), bytes=tb, files=tn, dir=MG.TRASH))
+        elif path == "/api/storage":
+            self._json(200, MG.storage(base))
+
+    def _manage_post(self, path):
+        self.close_connection = True
+        if not self._manage_ok():
+            self._json(404, dict(error="not available")); return
+        host = self.headers.get("Host", ""); origin = self.headers.get("Origin")
+        if (self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json"
+                or self.headers.get("X-TeslaUSB-Manage") != "1"
+                or (origin is not None and origin not in ("http://" + host, "http://" + host.split(":")[0]))):
+            self._json(403, dict(error="forbidden")); return
+        try:
+            ln = int(self.headers.get("Content-Length", "0"))
+            if ln <= 0 or ln > 262144: raise ValueError
+            body = json.loads(self.rfile.read(ln).decode("utf-8"))
+            if not isinstance(body, dict): raise ValueError
+            action = body.get("action")
+            if action not in ("delete", "restore", "purge"): raise ValueError
+        except (ValueError, UnicodeDecodeError):
+            self._json(400, dict(error="bad request")); return
+        try:
+            blocked = self._blocked_paths()[0] if action == "delete" else set()
+            if path == "/api/manage/preview":
+                self._json(200, MG.preview(action, body.get("targets"), blocked)); return
+            r = MG.execute(action, body.get("token"), body.get("confirm", ""), blocked)
+            sys.stderr.write("%s manage %s: %s from %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), action,
+                             json.dumps(dict((k, v) for k, v in r.items() if k != "skipped"), ensure_ascii=True), self.client_address[0]))
+            self._json(200, r)
+        except MG.Refused as e:
+            self._json(409, dict(error=str(e)))
+        except OSError as e:
+            self._json(500, dict(error="storage error: %s" % (e.strerror or e)))
+
+    def do_HEAD(self):
+        self._head = True
+        try: self.do_GET()
+        finally: self._head = False
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        q = {}
+        if "?" in self.path:
+            for kv in self.path.split("?", 1)[1].split("&"):
+                if "=" in kv:
+                    k, v = kv.split("=", 1); q[k] = urllib.parse.unquote(v)
+        if path.startswith("/api/v1/"):
+            API1.handle_api_v1(self, "GET", path, q); return
+        if path == "/web/control/state":
+            self._json(200, self.server.control.summary()); return
+        try: days = max(1, min(90, int(q.get("days", 14))))
+        except ValueError: days = 14
+        try: n = max(1, min(500, int(q.get("n", 20))))
+        except ValueError: n = 20
+        if path in ("/", "/index.html"):
+            self._send(200, page(build(self.server.src, days), days, n, self._chime_ok(), self.server.control), "text/html; charset=utf-8")
+        elif path == "/cam":
+            self._send(200, CV.cam_page(CSS, esc, CAM.CAM_ROOT), "text/html; charset=utf-8")
+        elif path == "/api/cam/events":
+            ok = os.path.isdir(CAM.CAM_ROOT)
+            self._json(200, dict(root=CAM.CAM_ROOT, events=CAM.list_events() if ok else [], error=None if ok else "找不到影片資料夾 %s" % CAM.CAM_ROOT))
+        elif path == "/api/cam/event":
+            ev = CAM.event_detail(urllib.parse.unquote(q.get("id", "")))
+            if ev: self._json(200, ev)
+            else: self._json(404, dict(error="not found"))
+        elif path == "/cam/file":
+            rel = urllib.parse.unquote(q.get("p", ""))
+            a = CAM.resolve_file(rel)
+            if not a: self._send(404, "not found\n", "text/plain"); return
+            extra = {"Content-Disposition": "attachment; filename=\"%s\"" % os.path.basename(a[0]).replace('"', "")} if q.get("dl") == "1" else None
+            self._send_file(a[0], a[1], "private, max-age=3600", extra)
+        elif path == "/api/cam/telemetry":
+            self._cam_telemetry(urllib.parse.unquote(q.get("p", "")))
+        elif path == "/api/cam/export":
+            self._json(200, CX.status(urllib.parse.unquote(q.get("id", ""))))
+        elif path == "/cam/export/file":
+            eid = urllib.parse.unquote(q.get("id", ""))
+            p = CX.out_path(eid)
+            if CX.status(eid).get("state") != "done" or not os.path.isfile(p): self._send(404, "not found\n", "text/plain"); return
+            nm = "tesla-%s.mp4" % re.sub(r"[^A-Za-z0-9_-]+", "_", eid)[-60:]
+            self._send_file(p, "video/mp4", "private, max-age=0, must-revalidate",
+                            {"Content-Disposition": "attachment; filename=\"%s\"" % nm} if q.get("dl") == "1" else None)
+        elif path == "/fragment/live":
+            self._send(200, live_html(build(self.server.src, days), days, n, q.get("stats") == "1", q.get("recent") == "1", q.get("wifi") == "1"), "text/html; charset=utf-8")
+        elif path == "/api/chime" and self._chime_ok():
+            st = CH.status(); st["files"] = CH.list_files()
+            self._send(200, json.dumps(st, ensure_ascii=False), "application/json; charset=utf-8")
+        elif path == "/chime/audio" and self._chime_ok():
+            a = CH.audio_for(urllib.parse.unquote(q.get("name", "")))
+            if a: self._send_file(a[0], "audio/wav" if a[1] == "audio/wav" else a[1], "private, max-age=300")
+            else: self._send(404, "not found\n", "text/plain")
+        elif path == "/chime/preview.wav" and self._chime_ok():
+            a = CH.preview_audio(q.get("id", ""))
+            if a: self._send_file(a[0], "audio/wav", "private, max-age=0, must-revalidate")
+            else: self._send(404, "not found\n", "text/plain")
+        elif path == "/chime/active.wav" and self._chime_ok():
+            a = CH.active_audio()
+            if a: self._send_file(a[0], "audio/wav", "private, max-age=0, must-revalidate")
+            else: self._send(404, "not found\n", "text/plain")
+        elif path == "/api/summary":
+            self._send(200, json.dumps(to_json(build(self.server.src, days)), ensure_ascii=False), "application/json; charset=utf-8")
+        elif path == "/favicon.ico":
+            self.send_response(204); self.send_header("Content-Length", "0"); self.send_header("Cache-Control", "max-age=86400"); self.end_headers()
+        elif path == "/api/stream":
+            self._stream()
+        elif path in ("/manage", "/manage/storage", "/api/manage/list", "/api/manage/trash", "/api/storage"):
+            self._manage_get(path)
+        elif path == "/healthz":
+            self._send(200, "ok\n", "text/plain")
+        else:
+            self._send(404, "not found\n", "text/plain")
+
+    def _stream(self):
+        """Server-Sent Events: live upload state about once a second while a transfer runs (see Hub)."""
+        hub = self.server.hub
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store"); self.send_header("X-Accel-Buffering", "no"); self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        hub.add()
+        seq = -1
+        try:
+            self.wfile.write(b"retry: 2000\n\n"); self.wfile.flush()
+            while True:
+                seq, payload = hub.wait(seq, 12)
+                if payload is None: msg = b": keepalive\n\n"
+                else: msg = ("id: %d\nevent: live\ndata: %s\n\n" % (seq, payload)).encode("utf-8")
+                self.wfile.write(msg); self.wfile.flush()
+        except (OSError, ValueError):
+            pass
+        finally:
+            hub.remove()
+
+    def _json(self, code, obj):
+        self._send(code, json.dumps(obj, ensure_ascii=False), "application/json; charset=utf-8")
+
+    def _cam_telemetry(self, rel):
+        """Per-frame driving data (SEI) of one clip, read-only from the TeslaCam folder, cached in <mon>/data/telemetry."""
+        a = CAM.resolve_file(rel)
+        if not a or a[1] != "video/mp4": self._json(404, dict(error="not found")); return
+        try: gz = TM.get(a[0])
+        except OSError: self._json(404, dict(error="not found")); return
+        hdrs = {}
+        if "gzip" in self.headers.get("Accept-Encoding", ""): body = gz; hdrs["Content-Encoding"] = "gzip"
+        else:
+            import gzip as _gz
+            body = _gz.decompress(gz)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8"); self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "private, max-age=600"); self.send_header("Vary", "Accept-Encoding"); self.send_header("X-Content-Type-Options", "nosniff")
+        for k, v in hdrs.items(): self.send_header(k, v)
+        self.end_headers()
+        if not self._head: self.wfile.write(body)
+
+    def _same_origin_ui_ok(self):
+        host = self.headers.get("Host", "")
+        origin = self.headers.get("Origin")
+        if self.headers.get("X-TeslaUSB-UI") != "1":
+            return False
+        if origin is not None and origin not in ("http://" + host, "https://" + host, "http://" + host.split(":")[0]):
+            return False
+        return True
+
+    def _handle_web_control_post(self, path):
+        if not self._same_origin_ui_ok():
+            self._json(403, dict(error="forbidden")); return
+        body, err = API1._read_json_body(self, 8192)
+        if err:
+            self._json(400, dict(error=err)); return
+        ctrl = self.server.control
+        if path == "/web/control/pause":
+            if "paused" not in body or not isinstance(body["paused"], bool):
+                self._json(400, dict(error="paused boolean required")); return
+            st, cmd = ctrl.set_pause(
+                paused=body["paused"], updated_by="web-ui",
+                reason=body.get("reason") or "",
+                interrupt_now=bool(body.get("interrupt_now", False)),
+                resume_now=bool(body.get("resume_now", False)),
+            )
+            self._json(200, dict(ok=True, pause=st, queued_command=cmd)); return
+        if path == "/web/control/exclude/remove":
+            try:
+                ok = ctrl.remove_exclude(body.get("category"), body.get("event_id"))
+            except ValueError as e:
+                self._json(400, dict(error=str(e))); return
+            self._json(200, dict(ok=ok)); return
+        self._json(404, dict(error="unknown web control endpoint"))
+
+    def do_POST(self):
+        self.close_connection = True          # error paths below may leave an unread body on a keep-alive socket
+        path = self.path.split("?", 1)[0]
+        q = {}
+        if "?" in self.path:
+            for kv in self.path.split("?", 1)[1].split("&"):
+                if "=" in kv:
+                    k, v = kv.split("=", 1); q[k] = urllib.parse.unquote(v)
+        if path.startswith("/api/v1/"):
+            API1.handle_api_v1(self, "POST", path, q); return
+        if path.startswith("/web/control/"):
+            self._handle_web_control_post(path); return
+        if path == "/api/cam/export":
+            self._cam_export(); return
+        if path in ("/api/manage/preview", "/api/manage/do"):
+            self.close_connection = True
+            self._json(404, dict(error="delete feature on hold")); return
+        if path == "/api/chime/volume/preview" and self._chime_ok():
+            self._chime_volume(path); return
+        if path != "/api/chime/apply" or not self._chime_ok():
+            self._send(405, "read-only\n", "text/plain"); return
+        # CSRF / cross-site protection: JSON content type + custom header (both force a CORS preflight that we never
+        # answer) and, when the browser sends Origin, it must be this very host.
+        host = self.headers.get("Host", "")
+        origin = self.headers.get("Origin")
+        if (self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json"
+                or self.headers.get("X-Chime-Apply") != "1"
+                or (origin is not None and origin not in ("http://" + host, "http://" + host.split(":")[0]))):
+            self._json(403, dict(error="forbidden")); return
+        try:
+            ln = int(self.headers.get("Content-Length", "0"))
+            if ln <= 0 or ln > 4096: raise ValueError
+            body = json.loads(self.rfile.read(ln).decode("utf-8"))
+            name = body.get("name"); convert = bool(body.get("convert", False))
+            gain = body.get("gain"); normalize = bool(body.get("normalize", False))
+            if not isinstance(name, str): raise ValueError
+        except (ValueError, UnicodeDecodeError):
+            self._json(400, dict(error="bad request")); return
+        try:
+            with APPLY_LOCK:
+                st = CH.apply(name, convert, gain, normalize)
+            sys.stderr.write("%s chime applied: %s (convert=%s, gain=%s, normalize=%s) from %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), name, convert, gain, normalize, self.client_address[0]))
+            self._json(200, dict(ok=True, status=st))
+        except ValueError as e:
+            self._json(400, dict(error=str(e)))
+        except subprocess.TimeoutExpired:
+            self._json(500, dict(error="conversion timed out"))
+        except OSError as e:
+            self._json(500, dict(error="storage error: %s" % e.strerror))
+
+    def _chime_volume(self, path):
+        """Volume preview: writes only a temp file under <TESLAUSB_MON>/chime/volprev."""
+        host = self.headers.get("Host", "")
+        origin = self.headers.get("Origin")
+        if (self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json"
+                or self.headers.get("X-Chime-Apply") != "1"
+                or (origin is not None and origin not in ("http://" + host, "http://" + host.split(":")[0]))):
+            self._json(403, dict(error="forbidden")); return
+        try:
+            ln = int(self.headers.get("Content-Length", "0"))
+            if ln <= 0 or ln > 4096: raise ValueError
+            body = json.loads(self.rfile.read(ln).decode("utf-8"))
+            if not isinstance(body, dict): raise ValueError
+        except (ValueError, UnicodeDecodeError):
+            self._json(400, dict(error="bad request")); return
+        try:
+            with APPLY_LOCK:
+                r = CH.make_preview(body.get("name"), body.get("gain"), bool(body.get("normalize", False)))
+            self._json(200, r)
+        except ValueError as e:
+            self._json(400, dict(error=str(e)))
+        except subprocess.TimeoutExpired:
+            self._json(500, dict(error="processing timed out"))
+        except OSError as e:
+            self._json(500, dict(error="storage error: %s" % e.strerror))
+
+    def _cam_export(self):
+        """Second narrowly scoped write: start a background grid export (output only under <TESLAUSB_MON>/export)."""
+        host = self.headers.get("Host", ""); origin = self.headers.get("Origin")
+        if (self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json"
+                or self.headers.get("X-Cam-Export") != "1"
+                or (origin is not None and origin not in ("http://" + host, "http://" + host.split(":")[0]))):
+            self._json(403, dict(error="forbidden")); return
+        try:
+            ln = int(self.headers.get("Content-Length", "0"))
+            if ln <= 0 or ln > 4096: raise ValueError
+            eid = json.loads(self.rfile.read(ln).decode("utf-8")).get("id")
+            if not isinstance(eid, str): raise ValueError
+        except (ValueError, UnicodeDecodeError, AttributeError):
+            self._json(400, dict(error="bad request")); return
+        try:
+            st = CX.start(eid)
+            sys.stderr.write("%s cam export started: %s from %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), eid, self.client_address[0]))
+            self._json(200, st)
+        except ValueError as e:
+            self._json(409, dict(error=str(e)))
+
+    def _dispatch_api_method(self, method):
+        self.close_connection = True
+        path = self.path.split("?", 1)[0]
+        q = {}
+        if "?" in self.path:
+            for kv in self.path.split("?", 1)[1].split("&"):
+                if "=" in kv:
+                    k, v = kv.split("=", 1); q[k] = urllib.parse.unquote(v)
+        if path.startswith("/api/v1/"):
+            API1.handle_api_v1(self, method, path, q); return
+        self._send(405, "method not allowed\n", "text/plain")
+
+    def do_PUT(self): self._dispatch_api_method("PUT")
+    def do_DELETE(self): self._dispatch_api_method("DELETE")
+    def do_PATCH(self): self._dispatch_api_method("PATCH")
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def create_server(bind=None, port=None, state_dir=None, cam_root=None, partial_dir=None,
+                  chime_dir=None, trash_dir=None, start_live=True):
+    global LIVE, NAS_BASE, PI
+    bind = bind if bind is not None else CFG.web_bind()
+    port = int(port if port is not None else CFG.web_port())
+    state_dir = state_dir or CFG.state_dir()
+    cam_root = cam_root or CFG.teslacam_dir()
+    partial_dir = partial_dir or CFG.partial_dir()
+    chime_dir = chime_dir or CFG.chime_dir()
+    trash_dir = trash_dir or CFG.trash_dir()
+    os.makedirs(state_dir, exist_ok=True)
+    NAS_BASE = state_dir
+    PI = CFG.pi_ip()
+    CAM.set_root(cam_root)
+    MG.set_roots(cam_root, trash_dir)
+    CH.CHIME_DIR = chime_dir
+    CH.STATE_DIR = os.path.join(state_dir, "chime")
+    CX.BASE = state_dir
+    TM.set_cache(os.path.join(state_dir, "telemetry"))
+    srv = Server((bind, port), H)
+    srv.state_dir = state_dir
+    srv.cam_root = cam_root
+    srv.partial_dir = partial_dir
+    srv.trash_dir = trash_dir
+    srv.build_summary_fn = build
+    srv.src = Source("local", "", state_dir)
+    if start_live:
+        LIVE = LV.LiveMon(state_dir, partial_dir=partial_dir)
+        LIVE.start()
+    else:
+        LIVE = None
+    srv.hub = Hub(srv.src)
+    srv.control = CTRL.ControlStore(state_dir, on_change=srv.hub.notify_control)
+    return srv
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--bind", default=CFG.web_bind())
+    ap.add_argument("--port", type=int, default=CFG.web_port())
+    ap.add_argument("--state-dir", default=CFG.state_dir())
+    ap.add_argument("--cam-root", default=CFG.teslacam_dir())
+    ap.add_argument("--partial-dir", default=CFG.partial_dir())
+    ap.add_argument("--chime-dir", default=CFG.chime_dir())
+    ap.add_argument("--trash-dir", default=CFG.trash_dir())
+    o = ap.parse_args()
+    if not CFG.api_token():
+        sys.stderr.write("WARNING: API_TOKEN is empty; /api/v1/* endpoints are running without Bearer auth (dev mode)\n")
+    srv = create_server(
+        bind=o.bind, port=o.port, state_dir=o.state_dir, cam_root=o.cam_root,
+        partial_dir=o.partial_dir, chime_dir=o.chime_dir, trash_dir=o.trash_dir, start_live=True,
+    )
+    print("teslausb-server web+api on http://%s:%d/  (state=%s, cam=%s)" % (o.bind, o.port, o.state_dir, o.cam_root), flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.control.close()
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    main()
