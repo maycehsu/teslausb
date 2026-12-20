@@ -1,0 +1,954 @@
+#!/usr/bin/env python3
+"""TeslaUSB Pi Daemon — active Tailscale Long-Poll client, Wi-Fi telemetry, and USB-safe controller.
+
+Python 3 stdlib only (zero pip dependencies). Read-only rootfs compatible:
+  - Persistent state lives under STATE_DIR (default /mutable/teslausb-daemon)
+  - Ephemeral locks & PIDs live under RUN_DIR (default /run/teslausb-daemon)
+"""
+import argparse
+import fcntl
+import json
+import logging
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+DAEMON_VERSION = "1.0.0"
+VALID_CATEGORIES = ("SavedClips", "SentryClips")
+EVENT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
+WIFI_MAX_BYTES = 2 * 1024 * 1024
+WIFI_PUSH_CHUNK = 64 * 1024
+
+LOG = logging.getLogger("teslausb-daemon")
+
+
+def load_env_file(path):
+    """Parse KEY=VALUE lines from an env file without overriding existing os.environ keys."""
+    if not path or not os.path.isfile(path):
+        return
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                if "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                if not k:
+                    continue
+                if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+                    v = v[1:-1]
+                if k not in os.environ:
+                    os.environ[k] = v
+    except OSError as e:
+        LOG.warning("Could not read env file %s: %s", path, e)
+
+
+def load_config():
+    env_file = os.environ.get("DAEMON_ENV_FILE", "/mutable/teslausb-daemon/daemon.env")
+    load_env_file(env_file)
+    return {
+        "server_url": os.environ.get("SERVER_URL", "").rstrip("/"),
+        "daemon_token": os.environ.get("DAEMON_TOKEN", ""),
+        "state_dir": os.environ.get("STATE_DIR", "/mutable/teslausb-daemon"),
+        "run_dir": os.environ.get("RUN_DIR", "/run/teslausb-daemon"),
+        "teslacam_link_dir": os.environ.get("TESLACAM_LINK_DIR", "/mutable/TeslaCam"),
+        "cam_mount": os.environ.get("CAM_MOUNT", "/mnt/cam"),
+        "disable_gadget_cmd": os.environ.get("DISABLE_GADGET_CMD", "/root/bin/disable_gadget.sh"),
+        "enable_gadget_cmd": os.environ.get("ENABLE_GADGET_CMD", "/root/bin/enable_gadget.sh"),
+        "mount_cam_cmd": os.environ.get("MOUNT_CAM_CMD", "mount /mnt/cam"),
+        "umount_cam_cmd": os.environ.get("UMOUNT_CAM_CMD", "umount /mnt/cam"),
+        "restart_teslausb_cmd": os.environ.get("RESTART_TESLAUSB_CMD", "systemctl restart teslausb.service"),
+        "chime_cmd": os.environ.get("CHIME_CMD", ""),
+        "wifi_iface": os.environ.get("WIFI_IFACE", "wlan0"),
+        "poll_timeout": float(os.environ.get("POLL_TIMEOUT", "25")),
+        "heartbeat_interval": float(os.environ.get("HEARTBEAT_INTERVAL", "15")),
+        "wifi_beat_interval": float(os.environ.get("WIFI_BEAT_INTERVAL", "300")),
+    }
+
+
+def validate_event(category, event_id):
+    """Strictly validate (category, event_id) against path traversal."""
+    if not isinstance(category, str) or category not in VALID_CATEGORIES:
+        raise ValueError("invalid category: %r (allowed: %s)" % (category, ", ".join(VALID_CATEGORIES)))
+    if not isinstance(event_id, str) or not EVENT_ID_RE.match(event_id):
+        raise ValueError("invalid event_id: %r" % (event_id,))
+    if event_id in (".", "..") or ".." in event_id or "/" in event_id or "\\" in event_id:
+        raise ValueError("invalid event_id: %r" % (event_id,))
+    return category, event_id
+
+
+def parse_event_ref(payload):
+    """Extract and validate (category, event_id) from command payload."""
+    cat = payload.get("category")
+    ev = payload.get("event_id")
+    if (not cat or not ev) and isinstance(payload.get("key"), str) and "/" in payload["key"]:
+        parts = payload["key"].split("/")
+        if len(parts) == 2:
+            cat, ev = parts[0], parts[1]
+    return validate_event(cat, ev)
+
+
+def atomic_write_text(path, content):
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_json(path, obj):
+    atomic_write_text(path, json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+
+
+def read_json(path, default):
+    if not os.path.isfile(path):
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def safe_subpath(base_dir, *parts):
+    """Resolve path under base_dir and verify it cannot escape base_dir."""
+    base_real = os.path.realpath(base_dir)
+    target = os.path.join(base_real, *parts)
+    # Check normalized lexical path (target itself may be a symlink tree, so don't follow final leaf)
+    target_norm = os.path.normpath(target)
+    if target_norm == base_real or not target_norm.startswith(base_real + os.sep):
+        raise ValueError("path escapes base directory: %s" % target_norm)
+    return target_norm
+
+
+def run_cmd(cmd_str, extra_args=None, timeout=60):
+    args = shlex.split(cmd_str)
+    if extra_args:
+        args.extend(extra_args)
+    if not args:
+        return 0, "", ""
+    proc = subprocess.run(
+        args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=timeout,
+    )
+    return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+
+
+class DaemonController:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.state_dir = cfg["state_dir"]
+        self.run_dir = cfg["run_dir"]
+        os.makedirs(self.state_dir, exist_ok=True)
+        os.makedirs(self.run_dir, exist_ok=True)
+
+        self.pause_file = os.path.join(self.state_dir, "pause_state.json")
+        self.excludes_file = os.path.join(self.state_dir, "excludes.txt")
+        self.pending_deletes_file = os.path.join(self.state_dir, "pending_deletes.json")
+        self.wifi_log_file = os.path.join(self.state_dir, "wifi.log")
+        self.wifi_sent_file = os.path.join(self.state_dir, "wifi.sent")
+
+        self.upload_lock_file = os.path.join(self.run_dir, "uploading.lock")
+        self.cam_op_lock_file = os.path.join(self.run_dir, "cam_op.lock")
+        self.rsync_pid_file = os.path.join(self.run_dir, "rsync.pid")
+
+        self._state_lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._poll_version = None
+        self._last_wifi_key = ""
+        self._last_wifi_beat = 0.0
+
+    # ---- HTTP client ----
+    def api_request(self, method, path, body=None, timeout=10):
+        base = self.cfg["server_url"]
+        if not base:
+            raise RuntimeError("SERVER_URL is not configured")
+        url = base + path
+        headers = {"Accept": "application/json"}
+        tok = self.cfg["daemon_token"]
+        if tok:
+            headers["Authorization"] = "Bearer " + tok
+        data = None
+        if body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            return resp.status, json.loads(raw) if raw else {}
+
+    # ---- Pause state ----
+    def get_pause_state(self):
+        with self._state_lock:
+            st = read_json(self.pause_file, None)
+            if isinstance(st, dict) and isinstance(st.get("paused"), bool):
+                return st
+            return {"paused": False, "updated_at": None, "updated_by": "local", "reason": ""}
+
+    def set_pause_state(self, paused, updated_at=None, updated_by="daemon", reason=""):
+        with self._state_lock:
+            st = {
+                "paused": bool(paused),
+                "updated_at": updated_at if updated_at is not None else time.time(),
+                "updated_by": str(updated_by or "daemon"),
+                "reason": str(reason or ""),
+            }
+            atomic_write_json(self.pause_file, st)
+            return st
+
+    # ---- Excludes ----
+    def read_excludes(self):
+        with self._state_lock:
+            if not os.path.isfile(self.excludes_file):
+                return []
+            out = []
+            try:
+                with open(self.excludes_file, "r", encoding="utf-8") as f:
+                    for raw in f:
+                        line = raw.strip()
+                        if not line or line.startswith("#") or "/" not in line:
+                            continue
+                        parts = line.split("/")
+                        if len(parts) != 2:
+                            continue
+                        try:
+                            cat, ev = validate_event(parts[0], parts[1])
+                            out.append("%s/%s" % (cat, ev))
+                        except ValueError:
+                            continue
+            except OSError:
+                return []
+            return sorted(set(out))
+
+    def write_excludes(self, keys):
+        with self._state_lock:
+            valid = set()
+            for k in keys:
+                if not isinstance(k, str) or "/" not in k:
+                    continue
+                parts = k.split("/")
+                if len(parts) != 2:
+                    continue
+                try:
+                    cat, ev = validate_event(parts[0], parts[1])
+                    valid.add("%s/%s" % (cat, ev))
+                except ValueError:
+                    continue
+            # Ensure any pending_deletes stay excluded until flushed
+            for item in self.read_pending_deletes():
+                valid.add(item["key"])
+            sorted_keys = sorted(valid)
+            content = ("\n".join(sorted_keys) + "\n") if sorted_keys else ""
+            atomic_write_text(self.excludes_file, content)
+            return sorted_keys
+
+    def add_exclude(self, category, event_id):
+        cat, ev = validate_event(category, event_id)
+        key = "%s/%s" % (cat, ev)
+        with self._state_lock:
+            cur = set(self.read_excludes())
+            cur.add(key)
+            self.write_excludes(cur)
+        return key
+
+    # ---- Pending deletes ----
+    def read_pending_deletes(self):
+        with self._state_lock:
+            items = read_json(self.pending_deletes_file, [])
+            if not isinstance(items, list):
+                return []
+            valid = []
+            seen = set()
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                try:
+                    cat, ev = validate_event(it.get("category"), it.get("event_id"))
+                except ValueError:
+                    continue
+                key = "%s/%s" % (cat, ev)
+                if key in seen:
+                    continue
+                seen.add(key)
+                valid.append({
+                    "category": cat,
+                    "event_id": ev,
+                    "key": key,
+                    "reason": str(it.get("reason") or ""),
+                    "queued_at": it.get("queued_at") or time.time(),
+                })
+            return valid
+
+    def queue_pending_delete(self, category, event_id, reason=""):
+        cat, ev = validate_event(category, event_id)
+        key = "%s/%s" % (cat, ev)
+        with self._state_lock:
+            items = self.read_pending_deletes()
+            if not any(it["key"] == key for it in items):
+                items.append({
+                    "category": cat,
+                    "event_id": ev,
+                    "key": key,
+                    "reason": str(reason or ""),
+                    "queued_at": time.time(),
+                })
+                atomic_write_json(self.pending_deletes_file, items)
+        return key
+
+    # ---- Runtime upload/rsync status ----
+    def is_upload_locked(self):
+        """Return True if archive-clips.sh currently holds uploading.lock."""
+        if not os.path.exists(self.upload_lock_file):
+            return False
+        fd = None
+        try:
+            fd = os.open(self.upload_lock_file, os.O_RDWR | os.O_CREAT, 0o644)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        except OSError:
+            return False
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def is_overlay_mounted(self):
+        """Check /proc/mounts on Linux for an active TeslaCam overlay mount."""
+        if not os.path.isfile("/proc/mounts"):
+            return False
+        try:
+            with open("/proc/mounts", "r", encoding="utf-8") as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 3 and parts[2] == "overlay" and "teslacam" in parts[1].lower():
+                        return True
+        except OSError:
+            pass
+        return False
+
+    def is_upload_active(self):
+        return self.is_upload_locked() or self.is_overlay_mounted()
+
+    def get_rsync_pid(self):
+        if not os.path.isfile(self.rsync_pid_file):
+            return None
+        try:
+            with open(self.rsync_pid_file, "r", encoding="utf-8") as f:
+                raw = f.read().strip()
+            pid = int(raw)
+            return pid if pid > 1 else None
+        except (OSError, ValueError):
+            return None
+
+    def is_pid_alive(self, pid):
+        if not pid:
+            return False
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        # Treat zombie processes as no longer alive
+        proc_stat = "/proc/%d/stat" % pid
+        if os.path.isfile(proc_stat):
+            try:
+                with open(proc_stat, "r", encoding="utf-8") as f:
+                    st = f.read()
+                rparen = st.rfind(")")
+                if rparen > 0:
+                    state = st[rparen + 2 : rparen + 3]
+                    if state in ("Z", "X"):
+                        return False
+            except OSError:
+                return False
+        else:
+            try:
+                rc, out, _ = run_cmd("ps -o state= -p %d" % pid, timeout=2)
+                if rc != 0 or not out or out.startswith("Z"):
+                    return False
+            except Exception:
+                pass
+        return True
+
+    def is_rsync_running(self):
+        pid = self.get_rsync_pid()
+        if pid and self.is_pid_alive(pid):
+            return True
+        return False
+
+    def kill_active_rsync(self):
+        pid = self.get_rsync_pid()
+        if not pid:
+            return False, None, "no active rsync.pid"
+        if not self.is_pid_alive(pid):
+            try:
+                os.unlink(self.rsync_pid_file)
+            except OSError:
+                pass
+            return False, pid, "cleaned stale rsync.pid"
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and self.is_pid_alive(pid):
+            time.sleep(0.1)
+        if self.is_pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            time.sleep(0.2)
+        alive_after = self.is_pid_alive(pid)
+        try:
+            os.unlink(self.rsync_pid_file)
+        except OSError:
+            pass
+        return (not alive_after), pid, "killed" if not alive_after else "still alive after SIGKILL"
+
+    # ---- Sync from server poll payload ----
+    def sync_from_poll_payload(self, payload):
+        if not isinstance(payload, dict):
+            return
+        if isinstance(payload.get("version"), int):
+            self._poll_version = payload["version"]
+        up = payload.get("upload_paused")
+        if isinstance(up, dict) and isinstance(up.get("paused"), bool):
+            self.set_pause_state(
+                paused=up["paused"],
+                updated_at=up.get("updated_at"),
+                updated_by=up.get("updated_by") or "server",
+                reason=up.get("reason") or "",
+            )
+        excl = payload.get("excludes")
+        if isinstance(excl, list):
+            keys = []
+            for item in excl:
+                if isinstance(item, dict) and isinstance(item.get("key"), str):
+                    keys.append(item["key"])
+                elif isinstance(item, str):
+                    keys.append(item)
+            self.write_excludes(keys)
+
+    def quick_sync(self, timeout=3.0):
+        """Non-blocking server sync (poll?timeout=0) with short HTTP timeout.
+        Also safely processes/acks any commands claimed when the main daemon is offline."""
+        if not self.cfg["server_url"]:
+            return False
+        try:
+            status, payload = self.api_request("GET", "/api/v1/daemon/poll?timeout=0", timeout=timeout)
+            if status == 200 and isinstance(payload, dict):
+                self.sync_from_poll_payload(payload)
+                for cmd in payload.get("commands") or []:
+                    ctype = cmd.get("type", "")
+                    cid = cmd.get("id", "")
+                    cpayload = cmd.get("payload") or {}
+                    if ctype == "resume_upload":
+                        # Already inside connect-archive.sh; clear pause and ack without restarting service
+                        self.set_pause_state(False, updated_by="quick_sync", reason=str(cpayload.get("reason") or ""))
+                        self.ack_command(cid, "acked", {"paused": False, "restarted": False, "via": "quick_sync"})
+                    elif ctype == "delete_event":
+                        # Defer USB delete until disconnect-archive.sh flushes
+                        try:
+                            cat, ev = parse_event_ref(cpayload)
+                            key = self.add_exclude(cat, ev)
+                            self.queue_pending_delete(cat, ev, reason=str(cpayload.get("reason") or ""))
+                            self.ack_command(cid, "acked", {"excluded": key, "deferred_until_idle": True, "deleted": False})
+                        except Exception as ex:
+                            self.ack_command(cid, "failed", {"error": str(ex)})
+                    else:
+                        st, res = self.execute_command(cmd)
+                        self.ack_command(cid, st, res)
+                return True
+        except Exception as e:
+            LOG.debug("quick_sync failed (falling back to local state): %s", e)
+        return False
+
+    # ---- Two-stage USB-safe deletion ----
+    def flush_pending_deletes(self):
+        os.makedirs(self.run_dir, exist_ok=True)
+        lock_fd = os.open(self.cam_op_lock_file, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            items = self.read_pending_deletes()
+            if not items:
+                return {"flushed": 0, "completed": [], "errors": [], "remaining": 0}
+            if self.is_upload_active():
+                LOG.info("Upload active; deferring %d pending delete(s)", len(items))
+                return {"flushed": 0, "deferred": True, "completed": [], "errors": [], "remaining": len(items)}
+
+            link_dir = self.cfg["teslacam_link_dir"]
+            cam_mount = self.cfg["cam_mount"]
+            cam_teslacam = os.path.join(cam_mount, "TeslaCam")
+
+            # Stage 2a: remove symlink tree under TESLACAM_LINK_DIR
+            link_removed = []
+            for it in items:
+                cat, ev = it["category"], it["event_id"]
+                if os.path.isdir(link_dir):
+                    try:
+                        target_link = safe_subpath(link_dir, cat, ev)
+                        if os.path.islink(target_link) or os.path.isfile(target_link):
+                            os.unlink(target_link)
+                            link_removed.append(it["key"])
+                        elif os.path.isdir(target_link):
+                            shutil.rmtree(target_link)
+                            link_removed.append(it["key"])
+                    except Exception as e:
+                        LOG.warning("Failed removing link tree %s: %s", it["key"], e)
+
+            # Stage 2b: disable gadget -> mount -> delete from cam_disk -> umount -> ALWAYS enable gadget
+            completed = []
+            errors = []
+            rc_dis, _, err_dis = run_cmd(self.cfg["disable_gadget_cmd"])
+            if rc_dis != 0:
+                LOG.error("disable_gadget failed (rc=%d): %s", rc_dis, err_dis)
+                return {
+                    "flushed": 0,
+                    "completed": [],
+                    "errors": ["disable_gadget rc=%d: %s" % (rc_dis, err_dis)],
+                    "remaining": len(items),
+                }
+            try:
+                rc_mnt, _, err_mnt = run_cmd(self.cfg["mount_cam_cmd"])
+                if rc_mnt != 0:
+                    LOG.error("mount_cam failed (rc=%d): %s", rc_mnt, err_mnt)
+                    errors.append("mount_cam rc=%d: %s" % (rc_mnt, err_mnt))
+                else:
+                    try:
+                        for it in items:
+                            cat, ev = it["category"], it["event_id"]
+                            try:
+                                if os.path.isdir(cam_teslacam):
+                                    target = safe_subpath(cam_teslacam, cat, ev)
+                                    if os.path.islink(target) or os.path.isfile(target):
+                                        os.unlink(target)
+                                    elif os.path.isdir(target):
+                                        shutil.rmtree(target)
+                                completed.append(it["key"])
+                            except Exception as e:
+                                errors.append("%s: %s" % (it["key"], e))
+                    finally:
+                        rc_umnt, _, err_umnt = run_cmd(self.cfg["umount_cam_cmd"])
+                        if rc_umnt != 0:
+                            LOG.error("umount_cam failed (rc=%d): %s", rc_umnt, err_umnt)
+                            errors.append("umount_cam rc=%d: %s" % (rc_umnt, err_umnt))
+            finally:
+                rc_en, _, err_en = run_cmd(self.cfg["enable_gadget_cmd"])
+                if rc_en != 0:
+                    LOG.error("enable_gadget failed (rc=%d): %s", rc_en, err_en)
+                    errors.append("enable_gadget rc=%d: %s" % (rc_en, err_en))
+
+            # Update pending_deletes.json (remove completed)
+            done_set = set(completed)
+            remaining = [it for it in items if it["key"] not in done_set]
+            with self._state_lock:
+                atomic_write_json(self.pending_deletes_file, remaining)
+
+            return {
+                "flushed": len(completed),
+                "completed": completed,
+                "links_removed": link_removed,
+                "errors": errors,
+                "remaining": len(remaining),
+            }
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
+
+    # ---- Command execution ----
+    def execute_command(self, cmd):
+        cid = cmd.get("id", "")
+        ctype = cmd.get("type", "")
+        payload = cmd.get("payload") or {}
+        LOG.info("Executing command id=%s type=%s", cid, ctype)
+        try:
+            if ctype == "interrupt_upload":
+                self.set_pause_state(True, updated_by="command", reason=str(payload.get("reason") or ""))
+                killed, pid, detail = self.kill_active_rsync()
+                return "acked", {"paused": True, "rsync_killed": killed, "pid": pid, "detail": detail}
+
+            if ctype == "resume_upload":
+                self.set_pause_state(False, updated_by="command", reason=str(payload.get("reason") or ""))
+                restarted = False
+                rc = 0
+                err = ""
+                if not self.is_rsync_running():
+                    rc, _, err = run_cmd(self.cfg["restart_teslausb_cmd"])
+                    restarted = (rc == 0)
+                    if rc != 0:
+                        return "failed", {"paused": False, "restarted": False, "rc": rc, "error": err}
+                return "acked", {"paused": False, "restarted": restarted, "rc": rc}
+
+            if ctype == "exclude_event":
+                cat, ev = parse_event_ref(payload)
+                key = self.add_exclude(cat, ev)
+                restarted = False
+                if payload.get("interrupt_if_active") and self.is_rsync_running():
+                    self.kill_active_rsync()
+                    rc, _, _ = run_cmd(self.cfg["restart_teslausb_cmd"])
+                    restarted = (rc == 0)
+                return "acked", {"excluded": key, "restarted": restarted}
+
+            if ctype == "delete_event":
+                cat, ev = parse_event_ref(payload)
+                # Stage 1: immediately add to excludes.txt
+                key = self.add_exclude(cat, ev)
+                # Stage 2: queue for USB-safe deletion
+                self.queue_pending_delete(cat, ev, reason=str(payload.get("reason") or ""))
+                if self.is_upload_active():
+                    return "acked", {"excluded": key, "deferred_until_idle": True, "deleted": False}
+                res = self.flush_pending_deletes()
+                ok = key in res.get("completed", []) and not res.get("errors")
+                return ("acked" if ok else "failed"), {
+                    "excluded": key,
+                    "deferred_until_idle": False,
+                    "deleted": key in res.get("completed", []),
+                    "flush": res,
+                }
+
+            if ctype == "sync_chime":
+                chime_cmd = self.cfg["chime_cmd"]
+                if not chime_cmd or not os.path.isfile(chime_cmd):
+                    return "acked", {"skipped": True, "reason": "CHIME_CMD not configured"}
+                rc1, out1, err1 = run_cmd(chime_cmd, ["fetch"])
+                rc2 = 0
+                if rc1 == 0 and not self.is_upload_active():
+                    rc2, _, _ = run_cmd(chime_cmd, ["install", "--reconnect"])
+                return ("acked" if rc1 == 0 and rc2 == 0 else "failed"), {
+                    "fetch_rc": rc1,
+                    "install_rc": rc2,
+                    "stdout": out1[:200],
+                    "stderr": err1[:200],
+                }
+
+            return "failed", {"error": "unsupported command type: %s" % ctype}
+        except Exception as e:
+            LOG.exception("Command %s (%s) failed", cid, ctype)
+            return "failed", {"error": str(e)}
+
+    def ack_command(self, command_id, status, result):
+        try:
+            self.api_request(
+                "POST",
+                "/api/v1/daemon/ack",
+                {"command_id": command_id, "status": status, "result": result},
+                timeout=10,
+            )
+        except Exception as e:
+            LOG.warning("Failed to ack command %s: %s", command_id, e)
+
+    # ---- Wi-Fi telemetry & Heartbeat ----
+    def sample_wifi(self):
+        iface = self.cfg["wifi_iface"]
+        ssid, sig, freq, rate = "-", "-", "-", "-"
+        if shutil.which("iw"):
+            try:
+                rc, out, _ = run_cmd("iw dev %s link" % shlex.quote(iface), timeout=5)
+                if rc == 0 and out:
+                    m = re.search(r"^\s*SSID:\s*(.+)$", out, re.M)
+                    if m:
+                        ssid = m.group(1).strip().replace("\t", " ")[:64] or "-"
+                    m = re.search(r"^\s*signal:\s*(-?\d+)", out, re.M)
+                    if m:
+                        sig = m.group(1)
+                    m = re.search(r"^\s*freq:\s*(\d+)", out, re.M)
+                    if m:
+                        freq = m.group(1)
+                    m = re.search(r"^\s*tx bitrate:\s*(\d+(?:\.\d+)?)", out, re.M)
+                    if m:
+                        rate = m.group(1)
+            except Exception:
+                pass
+        return {"ssid": ssid, "signal_dbm": sig, "freq": freq, "rate": rate}
+
+    def record_wifi_sample(self, sample, nas_up):
+        now = time.time()
+        nas = "up" if nas_up else "down"
+        rs = "rsync" if self.is_rsync_running() else "idle"
+        state_key = "%s|%s" % (sample["ssid"], nas)
+        ev = ""
+        if state_key != self._last_wifi_key:
+            ev = "CHANGE"
+        elif (now - self._last_wifi_beat) >= self.cfg["wifi_beat_interval"]:
+            ev = "beat"
+        if not ev:
+            return None
+        ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
+        line = "%s\t%s\t%s\tsig=%s\tfreq=%s\trate=%s\tnas=%s\t%s\n" % (
+            ts, ev, sample["ssid"], sample["signal_dbm"], sample["freq"], sample["rate"], nas, rs
+        )
+        try:
+            with open(self.wifi_log_file, "a", encoding="utf-8") as f:
+                f.write(line)
+            if os.path.getsize(self.wifi_log_file) > WIFI_MAX_BYTES:
+                os.replace(self.wifi_log_file, self.wifi_log_file + ".1")
+        except OSError as e:
+            LOG.warning("Could not write wifi.log: %s", e)
+        self._last_wifi_key = state_key
+        self._last_wifi_beat = now
+        return line.strip()
+
+    def push_wifi_log(self):
+        """Push unsent lines from wifi.log to POST /api/v1/hooks/lifecycle (event='wifi')."""
+        if not self.cfg["server_url"] or not os.path.isfile(self.wifi_log_file):
+            return 0
+        sent_ino, sent_off = 0, 0
+        if os.path.isfile(self.wifi_sent_file):
+            try:
+                with open(self.wifi_sent_file, "r", encoding="utf-8") as f:
+                    parts = f.read().strip().split()
+                    if len(parts) == 2:
+                        sent_ino, sent_off = int(parts[0]), int(parts[1])
+            except (OSError, ValueError):
+                pass
+        try:
+            st = os.stat(self.wifi_log_file)
+        except OSError:
+            return 0
+        off = sent_off if (st.st_ino == sent_ino and st.st_size >= sent_off) else 0
+        if st.st_size <= off:
+            return 0
+        with open(self.wifi_log_file, "rb") as f:
+            f.seek(off)
+            chunk = f.read(WIFI_PUSH_CHUNK)
+        last_nl = chunk.rfind(b"\n")
+        if last_nl < 0:
+            return 0
+        chunk = chunk[: last_nl + 1]
+        lines = [ln for ln in chunk.decode("utf-8", "replace").splitlines() if ln.strip()]
+        if not lines:
+            return 0
+        try:
+            status, _ = self.api_request("POST", "/api/v1/hooks/lifecycle", {"event": "wifi", "lines": lines}, timeout=10)
+            if status == 200:
+                atomic_write_text(self.wifi_sent_file, "%d %d\n" % (st.st_ino, off + len(chunk)))
+                return len(lines)
+        except Exception as e:
+            LOG.debug("push_wifi_log failed: %s", e)
+        return 0
+
+    def send_heartbeat(self, sample):
+        sig_val = None
+        try:
+            if sample["signal_dbm"] != "-":
+                sig_val = int(sample["signal_dbm"])
+        except ValueError:
+            pass
+        body = {
+            "daemon_version": DAEMON_VERSION,
+            "current_ssid": None if sample["ssid"] == "-" else sample["ssid"],
+            "signal_dbm": sig_val,
+            "freq": None if sample["freq"] == "-" else sample["freq"],
+            "rate": None if sample["rate"] == "-" else sample["rate"],
+            "upload_state": "uploading" if self.is_upload_active() else "idle",
+            "synced_pause_state": self.get_pause_state().get("paused", False),
+        }
+        status, _ = self.api_request("POST", "/api/v1/daemon/heartbeat", body, timeout=8)
+        return status == 200
+
+    # ---- Worker loops ----
+    def poll_loop(self):
+        backoff = 2.0
+        while not self._stop_event.is_set():
+            if not self.cfg["server_url"]:
+                self._stop_event.wait(5.0)
+                continue
+            qs = "timeout=%d" % int(self.cfg["poll_timeout"])
+            if self._poll_version is not None:
+                qs += "&since=%d" % self._poll_version
+            try:
+                status, payload = self.api_request(
+                    "GET",
+                    "/api/v1/daemon/poll?" + qs,
+                    timeout=self.cfg["poll_timeout"] + 10.0,
+                )
+                if status == 200 and isinstance(payload, dict):
+                    backoff = 2.0
+                    self.sync_from_poll_payload(payload)
+                    for cmd in payload.get("commands") or []:
+                        st, res = self.execute_command(cmd)
+                        self.ack_command(cmd["id"], st, res)
+                    # If idle and pending deletes exist, flush them safely
+                    if not self.is_upload_active() and self.read_pending_deletes():
+                        self.flush_pending_deletes()
+            except Exception as e:
+                LOG.warning("Poll error (retry in %.0fs): %s", backoff, e)
+                self._stop_event.wait(backoff)
+                backoff = min(30.0, backoff * 2.0)
+
+    def telemetry_loop(self):
+        interval = max(1.0, self.cfg["heartbeat_interval"])
+        while not self._stop_event.is_set():
+            sample = self.sample_wifi()
+            nas_up = False
+            if self.cfg["server_url"]:
+                try:
+                    nas_up = self.send_heartbeat(sample)
+                except Exception as e:
+                    LOG.debug("Heartbeat failed: %s", e)
+            self.record_wifi_sample(sample, nas_up)
+            if nas_up:
+                self.push_wifi_log()
+            self._stop_event.wait(interval)
+
+    def run_forever(self):
+        def _handle_sig(signum, _frame):
+            LOG.info("Received signal %d; shutting down", signum)
+            self._stop_event.set()
+
+        signal.signal(signal.SIGTERM, _handle_sig)
+        signal.signal(signal.SIGINT, _handle_sig)
+
+        t_poll = threading.Thread(target=self.poll_loop, name="poll-loop", daemon=True)
+        t_tel = threading.Thread(target=self.telemetry_loop, name="telemetry-loop", daemon=True)
+        t_poll.start()
+        t_tel.start()
+        LOG.info("TeslaUSB Pi Daemon v%s started (server=%s)", DAEMON_VERSION, self.cfg["server_url"] or "<unset>")
+        while not self._stop_event.is_set():
+            self._stop_event.wait(1.0)
+        t_poll.join(timeout=3.0)
+        t_tel.join(timeout=3.0)
+
+
+def run_with_upload_lock(ctrl, argv):
+    """Hold RUN_DIR/uploading.lock exclusively while running child command."""
+    os.makedirs(ctrl.run_dir, exist_ok=True)
+    fd = os.open(ctrl.upload_lock_file, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        proc = subprocess.run(argv)
+        return proc.returncode
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def main(argv=None):
+    logging.basicConfig(
+        level=os.environ.get("DAEMON_LOG_LEVEL", "INFO"),
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "--with-upload-lock":
+        cmd = raw_argv[1:]
+        if cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+        if not cmd:
+            return 2
+        cfg = load_config()
+        ctrl = DaemonController(cfg)
+        return run_with_upload_lock(ctrl, cmd)
+    parser = argparse.ArgumentParser(description="TeslaUSB Pi Daemon & Hook CLI")
+    parser.add_argument("--check-pause", action="store_true", help="Sync with server (3s) and exit 1 if paused, 0 if not")
+    parser.add_argument("--flush-deletes", action="store_true", help="Run USB-safe pending deletes if idle")
+    parser.add_argument("--push-wifi", action="store_true", help="Push unsent wifi.log lines to server")
+    parser.add_argument("--post-lifecycle", choices=["connect", "disconnect"], help="Post lifecycle event to server")
+    parser.add_argument("--post-plan", metavar="JSON_FILE", help="Post plan manifest JSON file to server")
+    parser.add_argument("--post-push-message", nargs=3, metavar=("TYPE", "TITLE", "MESSAGE"), help="Post push-message hook")
+    parser.add_argument("--with-upload-lock", nargs=argparse.REMAINDER, help="Run command while holding uploading.lock")
+    args = parser.parse_args(argv)
+
+    cfg = load_config()
+    ctrl = DaemonController(cfg)
+
+    if args.check_pause:
+        ctrl.quick_sync(timeout=3.0)
+        paused = ctrl.get_pause_state().get("paused", False)
+        return 1 if paused else 0
+
+    if args.flush_deletes:
+        res = ctrl.flush_pending_deletes()
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+
+    if args.push_wifi:
+        n = ctrl.push_wifi_log()
+        print(json.dumps({"pushed": n}))
+        return 0
+
+    if args.post_lifecycle:
+        try:
+            ctrl.api_request("POST", "/api/v1/hooks/lifecycle", {"event": args.post_lifecycle}, timeout=5)
+        except Exception as e:
+            LOG.warning("post-lifecycle %s failed: %s", args.post_lifecycle, e)
+        return 0
+
+    if args.post_plan:
+        try:
+            with open(args.post_plan, "r", encoding="utf-8") as f:
+                body = json.load(f)
+            if isinstance(body, dict):
+                body["event"] = "plan"
+                ctrl.api_request("POST", "/api/v1/hooks/lifecycle", body, timeout=10)
+        except Exception as e:
+            LOG.warning("post-plan failed: %s", e)
+        return 0
+
+    if args.post_push_message:
+        ev_type, title, msg = args.post_push_message
+        try:
+            ctrl.api_request(
+                "POST",
+                "/api/v1/hooks/push-message",
+                {"type": ev_type, "title": title, "message": msg},
+                timeout=5,
+            )
+        except Exception as e:
+            LOG.warning("post-push-message failed: %s", e)
+        return 0
+
+    if args.with_upload_lock:
+        cmd = args.with_upload_lock
+        if cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+        if not cmd:
+            return 2
+        return run_with_upload_lock(ctrl, cmd)
+
+    ctrl.run_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

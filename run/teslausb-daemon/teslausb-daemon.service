@@ -1,0 +1,16 @@
+[Unit]
+Description=TeslaUSB Pi Control & Telemetry Daemon
+After=network-online.target mutable.mount
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/mutable/teslausb-daemon/daemon.env
+ExecStart=/usr/bin/python3 /root/bin/teslausb-daemon/daemon.py
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

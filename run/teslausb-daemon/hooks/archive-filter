@@ -1,0 +1,70 @@
+#!/bin/bash
+# TeslaUSB hook: archive-filter (matches upstream archiveloop filterfile "$sentrylist" contract)
+# Reads $STATE_DIR/excludes.txt and removes matching SavedClips/<event>/* or SentryClips/<event>/*
+# lines from $1 in place atomically.
+set -eu
+
+CANDIDATE_FILE="${1:-}"
+[ -n "$CANDIDATE_FILE" ] && [ -f "$CANDIDATE_FILE" ] || exit 0
+
+ENV_FILE="${DAEMON_ENV_FILE:-/mutable/teslausb-daemon/daemon.env}"
+STATE_DIR_VAL="${STATE_DIR:-}"
+if [ -z "$STATE_DIR_VAL" ] && [ -f "$ENV_FILE" ]; then
+  STATE_DIR_VAL="$(awk -F= '/^[[:space:]]*STATE_DIR=/{sub(/^[^=]*=/,""); gsub(/^["\047]|["\047]$/,""); print; exit}' "$ENV_FILE" 2>/dev/null || true)"
+fi
+STATE_DIR_VAL="${STATE_DIR_VAL:-/mutable/teslausb-daemon}"
+EXCLUDES_FILE="$STATE_DIR_VAL/excludes.txt"
+
+[ -s "$EXCLUDES_FILE" ] || exit 0
+
+python3 - "$CANDIDATE_FILE" "$EXCLUDES_FILE" <<'PY'
+import os
+import re
+import sys
+import tempfile
+
+cand_path, excl_path = sys.argv[1], sys.argv[2]
+valid_cats = ("SavedClips", "SentryClips")
+ev_re = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
+
+excludes = set()
+with open(excl_path, "r", encoding="utf-8") as f:
+    for raw in f:
+        line = raw.strip()
+        if not line or line.startswith("#") or "/" not in line:
+            continue
+        parts = line.split("/")
+        if len(parts) != 2:
+            continue
+        cat, ev = parts
+        if cat in valid_cats and ev_re.match(ev) and ev not in (".", "..") and ".." not in ev:
+            excludes.add(f"{cat}/{ev}")
+
+if not excludes:
+    sys.exit(0)
+
+prefixes = tuple(k + "/" for k in excludes)
+kept = []
+with open(cand_path, "r", encoding="utf-8") as f:
+    for raw in f:
+        norm = raw.strip().lstrip("./")
+        if norm in excludes or norm.startswith(prefixes):
+            continue
+        kept.append(raw)
+
+parent = os.path.dirname(os.path.abspath(cand_path))
+fd, tmp = tempfile.mkstemp(prefix=".filter-", dir=parent)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as out:
+        out.writelines(kept)
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(tmp, cand_path)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
+exit 0
