@@ -54,6 +54,25 @@ TRASH_DIR=$TRASH_DIR
 EOF
 chmod 0644 /etc/teslausb-server.env
 
+# Compatibility aliases for the Pi-side defaults:
+# - setup sample uses RSYNC_PATH=/data/TeslaCam (container mount is /data/teslacam; Linux is case-sensitive)
+# - Pi hooks default --partial-dir to $(dirname RSYNC_PATH)/.teslausb-partial
+# Symlinks resolve via realpath, so rsync-wrap.sh's allowed-root check still applies.
+make_alias() {
+  local alias_path="$1" target="$2"
+  [ "$alias_path" = "$target" ] && return 0
+  if [ -L "$alias_path" ]; then
+    [ "$(readlink "$alias_path")" = "$target" ] || ln -sfn "$target" "$alias_path"
+  elif [ -e "$alias_path" ]; then
+    echo "WARNING: $alias_path exists and is not a symlink; alias to $target not created" >&2
+  else
+    mkdir -p "$(dirname "$alias_path")"
+    ln -s "$target" "$alias_path"
+  fi
+}
+make_alias /data/TeslaCam "$TESLACAM_DIR"
+make_alias "$(dirname "$TESLACAM_DIR")/.teslausb-partial" "$PARTIAL_DIR"
+
 HOST_KEY_DIR="$STATE_DIR/ssh_host_keys"
 if [ ! -f "$HOST_KEY_DIR/ssh_host_ed25519_key" ]; then
   ssh-keygen -t ed25519 -N "" -f "$HOST_KEY_DIR/ssh_host_ed25519_key" >/dev/null

@@ -291,14 +291,16 @@ if [ "${RSYNC_WRAP_DRY_VALIDATE_ONLY:-0}" = "1" ]; then
   echo "validated kind=$KIND"
   RC=0
 else
-  RSYNC_CMD="$CMD" RSYNC_LOG="$LOG" python3 - <<'PY'
+  # NOTE: feed the Python via -c, NOT a heredoc: a heredoc would replace stdin,
+  # which carries the rsync protocol stream from the SSH client.
+  RSYNC_CMD="$CMD" RSYNC_LOG="$LOG" python3 -c '
 import os, shlex, subprocess, sys
 argv = shlex.split(os.environ["RSYNC_CMD"])
 log = os.environ.get("RSYNC_LOG", "")
 if log:
     argv = [argv[0], argv[1], "--log-file=" + log, "--log-file-format=%i|%l|%n"] + argv[2:]
 sys.exit(subprocess.call(argv))
-PY
+'
   RC=$?
 fi
 
