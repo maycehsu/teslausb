@@ -42,20 +42,82 @@ KEY_FILE="${ROOT}${RSYNC_SSH_KEY_PATH}"
 mkdir -p "$(dirname "${KEY_FILE}")"
 
 # 1. Install user-supplied private key file or generate a new ed25519 keypair
-if [ -n "${RSYNC_SSH_PRIVATE_KEY:-}" ] && [ -f "${RSYNC_SSH_PRIVATE_KEY}" ]
-then
-  cp "${RSYNC_SSH_PRIVATE_KEY}" "${KEY_FILE}"
-  chmod 600 "${KEY_FILE}"
-  if [ -f "${RSYNC_SSH_PRIVATE_KEY}.pub" ]
+#
+# Zero-touch first boot: if RSYNC_SSH_PRIVATE_KEY is unset, look for a private key
+# dropped onto the FAT32 boot partition (bootfs) as "teslausb_ssh_key".
+# Resolve a configured path: prefer it as given (may already include ${ROOT}),
+# otherwise try ${ROOT}<path> when ROOT is set (tests / chroots).
+function resolve_key_path () {
+  local p="$1"
+  if [ -f "$p" ]
   then
-    cp "${RSYNC_SSH_PRIVATE_KEY}.pub" "${KEY_FILE}.pub"
+    printf '%s\n' "$p"
+    return 0
+  fi
+  if [ -n "${ROOT}" ] && [ "${p#/}" != "$p" ] && [ -f "${ROOT}${p}" ]
+  then
+    printf '%s\n' "${ROOT}${p}"
+    return 0
+  fi
+  return 1
+}
+
+# True if the file lives on a FAT32 boot location (/boot/firmware, /boot, /teslausb).
+function is_fat_boot_location () {
+  local f="$1"
+  case "$f" in
+    "${ROOT}/boot/firmware/"*|"${ROOT}/boot/"*|"${ROOT}/teslausb/"*) return 0 ;;
+  esac
+  return 1
+}
+
+SRC_KEY=""
+SRC_KEY_ORIGIN=""
+if [ -n "${RSYNC_SSH_PRIVATE_KEY:-}" ]
+then
+  if SRC_KEY="$(resolve_key_path "${RSYNC_SSH_PRIVATE_KEY}")"
+  then
+    SRC_KEY_ORIGIN="RSYNC_SSH_PRIVATE_KEY=${RSYNC_SSH_PRIVATE_KEY}"
+  else
+    log_progress "WARNING: RSYNC_SSH_PRIVATE_KEY=${RSYNC_SSH_PRIVATE_KEY} not found"
+  fi
+else
+  for cand in "${ROOT}/boot/firmware/teslausb_ssh_key" "${ROOT}/boot/teslausb_ssh_key" "${ROOT}/teslausb/teslausb_ssh_key"
+  do
+    if [ -f "$cand" ]
+    then
+      SRC_KEY="$cand"
+      SRC_KEY_ORIGIN="bootfs auto-detect"
+      break
+    fi
+  done
+fi
+
+if [ -n "${SRC_KEY}" ]
+then
+  cp "${SRC_KEY}" "${KEY_FILE}"
+  chmod 600 "${KEY_FILE}"
+  if [ -f "${SRC_KEY}.pub" ]
+  then
+    cp "${SRC_KEY}.pub" "${KEY_FILE}.pub"
     chmod 644 "${KEY_FILE}.pub"
   elif command -v ssh-keygen >/dev/null 2>&1
   then
-    ssh-keygen -y -f "${KEY_FILE}" > "${KEY_FILE}.pub"
-    chmod 644 "${KEY_FILE}.pub"
+    ssh-keygen -y -P "" -f "${KEY_FILE}" > "${KEY_FILE}.pub" 2>/dev/null || rm -f "${KEY_FILE}.pub"
+    if [ -s "${KEY_FILE}.pub" ]; then chmod 644 "${KEY_FILE}.pub"; fi
   fi
-  log_progress "Installed SSH private key from ${RSYNC_SSH_PRIVATE_KEY}"
+  log_progress "Installed SSH private key from ${SRC_KEY} (${SRC_KEY_ORIGIN})"
+  # Never leave a plain private key on the unprotected FAT32 boot partition.
+  if [ "${SRC_KEY}" != "${KEY_FILE}" ] && is_fat_boot_location "${SRC_KEY}"
+  then
+    rm -f "${SRC_KEY}"
+    if [ -e "${SRC_KEY}" ]
+    then
+      log_progress "WARNING: could not remove ${SRC_KEY} from boot partition; delete it manually"
+    else
+      log_progress "Removed private key ${SRC_KEY} from boot partition"
+    fi
+  fi
 elif [ ! -f "${KEY_FILE}" ]
 then
   if command -v ssh-keygen >/dev/null 2>&1

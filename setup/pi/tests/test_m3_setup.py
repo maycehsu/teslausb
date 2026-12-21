@@ -416,5 +416,89 @@ class TestM3Setup(unittest.TestCase):
             self.assertIn("TESLAUSB_API_TOKEN", res.stdout + res.stderr)
 
 
+    def _gen_test_key(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "teslausb-test", "-f", str(path)],
+            check=True,
+        )
+        path.with_name(path.name + ".pub").unlink()
+
+    def test_07_bootfs_private_key_auto_import_and_cleanup(self):
+        base_env = {
+            "ARCHIVE_SYSTEM": "rsync",
+            "RSYNC_USER": "teslausb",
+            "RSYNC_SERVER": "100.64.0.10",
+            "RSYNC_PORT": "2223",
+        }
+
+        # Case A: key dropped on bootfs (/boot/firmware), RSYNC_SSH_PRIVATE_KEY unset
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "teslausb").mkdir(parents=True)
+            boot_key = root / "boot/firmware/teslausb_ssh_key"
+            self._gen_test_key(boot_key)
+            expected_pub = subprocess.check_output(["ssh-keygen", "-y", "-P", "", "-f", str(boot_key)], text=True).split()[:2]
+
+            self._run_script(
+                "setup/pi/configure-rsync-ssh.sh",
+                {**base_env, "TESLAUSB_ROOT": str(root), "RSYNC_SSH_PRIVATE_KEY": ""},
+            )
+            key = root / "mutable/ssh/id_ed25519"
+            self.assertTrue(key.is_file())
+            self.assertEqual(stat.S_IMODE(key.stat().st_mode), 0o600)
+            pub = root / "mutable/ssh/id_ed25519.pub"
+            self.assertTrue(pub.is_file())
+            self.assertEqual(stat.S_IMODE(pub.stat().st_mode), 0o644)
+            self.assertEqual(pub.read_text().split()[:2], expected_pub)
+            exported = root / "teslausb/teslausb_ssh_key.pub"
+            self.assertTrue(exported.is_file())
+            self.assertEqual(exported.read_text().split()[:2], expected_pub)
+            self.assertFalse(boot_key.exists(), "private key must be removed from FAT32 bootfs")
+            # Idempotent rerun keeps the imported key
+            self._run_script(
+                "setup/pi/configure-rsync-ssh.sh",
+                {**base_env, "TESLAUSB_ROOT": str(root), "RSYNC_SSH_PRIVATE_KEY": ""},
+            )
+            self.assertEqual(pub.read_text().split()[:2], expected_pub)
+
+        # Case B: explicit absolute RSYNC_SSH_PRIVATE_KEY=/boot/teslausb_ssh_key with ROOT prefix
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "teslausb").mkdir(parents=True)
+            boot_key = root / "boot/teslausb_ssh_key"
+            self._gen_test_key(boot_key)
+            expected_pub = subprocess.check_output(["ssh-keygen", "-y", "-P", "", "-f", str(boot_key)], text=True).split()[:2]
+            self._run_script(
+                "setup/pi/configure-rsync-ssh.sh",
+                {**base_env, "TESLAUSB_ROOT": str(root), "RSYNC_SSH_PRIVATE_KEY": "/boot/teslausb_ssh_key"},
+            )
+            self.assertEqual((root / "mutable/ssh/id_ed25519.pub").read_text().split()[:2], expected_pub)
+            self.assertFalse(boot_key.exists())
+
+        # Case C: auto-detect on /teslausb (bootfs mount), and a key outside boot locations is kept
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "teslausb").mkdir(parents=True)
+            boot_key = root / "teslausb/teslausb_ssh_key"
+            self._gen_test_key(boot_key)
+            self._run_script(
+                "setup/pi/configure-rsync-ssh.sh",
+                {**base_env, "TESLAUSB_ROOT": str(root), "RSYNC_SSH_PRIVATE_KEY": ""},
+            )
+            self.assertTrue((root / "mutable/ssh/id_ed25519").is_file())
+            self.assertFalse(boot_key.exists())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside = root / "keys/custom_key"
+            self._gen_test_key(outside)
+            self._run_script(
+                "setup/pi/configure-rsync-ssh.sh",
+                {**base_env, "TESLAUSB_ROOT": str(root), "RSYNC_SSH_PRIVATE_KEY": str(outside)},
+            )
+            self.assertEqual(stat.S_IMODE((root / "mutable/ssh/id_ed25519").stat().st_mode), 0o600)
+            self.assertTrue(outside.exists(), "keys outside FAT32 boot locations must not be deleted")
+
 if __name__ == "__main__":
     unittest.main()

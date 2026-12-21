@@ -53,6 +53,14 @@ export SHARE_PASSWORD='password'
 #export RSYNC_BWLIMIT=800
 # Optional RO-rootfs safe SSH key path (defaults to /mutable/ssh/id_ed25519; auto-generated if missing)
 #export RSYNC_SSH_KEY_PATH=/mutable/ssh/id_ed25519
+# Zero-touch first boot with a pre-made SSH key:
+# Drop the private key file named "teslausb_ssh_key" (ed25519, no passphrase) onto the
+# bootfs partition next to this file. On first boot it is installed to
+# /mutable/ssh/id_ed25519 (0600), the public key is exported to /teslausb/teslausb_ssh_key.pub,
+# and the private key copy on FAT32 bootfs is deleted automatically.
+# Pre-install the matching .pub on the server (config/pi_authorized_keys.pub) beforehand.
+# Optionally point to a different file instead (e.g. /boot/firmware/my_key):
+#export RSYNC_SSH_PRIVATE_KEY=/boot/firmware/teslausb_ssh_key
 # Optional pre-pinned known_hosts line for RSYNC_SERVER (if unset, accept-new writes to /mutable/ssh/known_hosts)
 #export RSYNC_SSH_HOST_KEY='[100.64.0.10]:2223 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExamplePlaceholderKey'
 
