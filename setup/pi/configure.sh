@@ -811,6 +811,15 @@ log_progress "Using archive module: $archive_module"
 install_archive_scripts /root/bin "$archive_module"
 /tmp/verify-and-configure-archive.sh
 
+if [ "$ARCHIVE_SYSTEM" = "rsync" ]
+then
+  copy_script setup/pi/configure-rsync-ssh.sh /tmp
+  /tmp/configure-rsync-ssh.sh
+fi
+
+copy_script setup/pi/configure-teslausb-daemon.sh /tmp
+/tmp/configure-teslausb-daemon.sh
+
 systemctl disable teslausb.service || true
 
 cat << EOF > /lib/systemd/system/teslausb.service

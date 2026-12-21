@@ -15,6 +15,16 @@
 # Note that some devices, like Raspberry Pi Zero W, only support 2.4 GHz wifi.
 export SSID='your_ssid'
 export WIFIPASS='your_pass'
+# Optional: Wi-Fi country code and multi-AP networks (WPA2-PSK or Open Wi-Fi).
+# Leave password empty ('') for Open Wi-Fi. Higher priority is preferred when multiple APs are in range.
+# export WIFI_COUNTRY='US'
+# export WIFI_PRIORITY=100
+# export WIFI_SSID_2='secondary_home_ssid'
+# export WIFI_PASS_2='secondary_wifi_pass'
+# export WIFI_PRIORITY_2=90
+# export WIFI_SSID_3='open_garage_wifi'
+# export WIFI_PASS_3=''
+# export WIFI_PRIORITY_3=80
 
 # Variables for CIFS (Windows/Mac file sharing) archiving.
 # If you want to use rsync, rclone, or NFS, delete or comment out this section
@@ -33,9 +43,18 @@ export SHARE_PASSWORD='password'
 # For instructions setting up SSH Public Key authentication, view:
 # https://github.com/marcone/teslausb/blob/main-dev/doc/SetupRSync.md#step-1-authentication
 #export ARCHIVE_SYSTEM=rsync
-#export RSYNC_USER=username
-#export RSYNC_SERVER=hostname_or_ip
-#export RSYNC_PATH=path_on_server
+#export RSYNC_USER=teslausb
+#export RSYNC_SERVER=100.64.0.10
+#export RSYNC_PATH=/data/TeslaCam
+# Option B SSH/rsync extensions (all optional; leave commented for standard upstream rsync):
+# Custom SSH port (Option B Docker server default is 2223)
+#export RSYNC_PORT=2223
+# Optional bandwidth limit in KB/s (helpful on shared/community Wi-Fi, e.g. 800)
+#export RSYNC_BWLIMIT=800
+# Optional RO-rootfs safe SSH key path (defaults to /mutable/ssh/id_ed25519; auto-generated if missing)
+#export RSYNC_SSH_KEY_PATH=/mutable/ssh/id_ed25519
+# Optional pre-pinned known_hosts line for RSYNC_SERVER (if unset, accept-new writes to /mutable/ssh/known_hosts)
+#export RSYNC_SSH_HOST_KEY='[100.64.0.10]:2223 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExamplePlaceholderKey'
 
 # Variables for rclone archiving
 # If you are using rclone to archive to a local (non-cloud) server,
@@ -493,3 +512,30 @@ export TEMPERATURE_POSTARCHIVE=true
 
 # Uncomment and change if you want a different branch than main-dev
 # export BRANCH=main-dev
+
+############################################################################
+# Tailscale Auto-Setup (RO-rootfs safe: /var/lib/tailscale -> /mutable/tailscale)
+# Set TAILSCALE_ENABLED=true (or provide TAILSCALE_AUTHKEY) to install and
+# enable Tailscale automatically. Leave TAILSCALE_AUTHKEY empty to authenticate
+# interactively after boot via 'sudo tailscale up'.
+############################################################################
+# export TAILSCALE_ENABLED=true
+# export TAILSCALE_AUTHKEY='tskey-auth-replace-with-your-ephemeral-or-reusable-key'
+# export TAILSCALE_HOSTNAME='teslausb'
+# export TAILSCALE_EXTRA_ARGS='--ssh'
+
+############################################################################
+# Option B Pi Control & Telemetry Daemon (run/teslausb-daemon/)
+# Connects TeslaUSB to the Option B Docker Compose server (server/) for Web/iOS
+# dashboard status, pause/resume, event exclude/delete, and Wi-Fi telemetry.
+# Setting TESLAUSB_API_URL automatically enables the daemon and wires all 6
+# archiveloop hooks + /mutable/teslausb-daemon/daemon.env (mode 0600).
+############################################################################
+# export TESLAUSB_DAEMON_ENABLED=true
+# export TESLAUSB_API_URL='http://100.64.0.10:8897'
+# export TESLAUSB_API_TOKEN='replace-with-random-daemon-token'
+# export TESLAUSB_DEVICE_ID='teslausb'
+# export TESLAUSB_POLL_TIMEOUT=25
+# export TESLAUSB_HEARTBEAT_INTERVAL=15
+# export TESLAUSB_WIFI_BEAT_INTERVAL=300
+# export TESLAUSB_CHIME_CMD=''

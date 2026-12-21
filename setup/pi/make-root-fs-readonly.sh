@@ -98,12 +98,28 @@ then
   sed -i 's/Before=.*/After=mutable.mount/' /lib/systemd/system/fake-hwclock.service
 fi
 
-if [ -d /var/lib/NetworkManager/ ] && [ -n "$AP_SSID" ]
+if [ -d /var/lib/NetworkManager/ ] && [ ! -L /var/lib/NetworkManager ]
 then
   log_progress "Moving /var/lib/NetworkManager to mutable"
   mkdir -p /mutable/var/lib/
-  mv /var/lib/NetworkManager /mutable/var/lib/
-  ln -s /mutable/var/lib/NetworkManager/ /var/lib/NetworkManager
+  if [ -d /mutable/var/lib/NetworkManager ]
+  then
+    cp -a /var/lib/NetworkManager/. /mutable/var/lib/NetworkManager/ 2>/dev/null || true
+    rm -rf /var/lib/NetworkManager
+  else
+    mv /var/lib/NetworkManager /mutable/var/lib/
+  fi
+  ln -s /mutable/var/lib/NetworkManager /var/lib/NetworkManager
+fi
+
+if [ -d /var/lib/tailscale ] && [ ! -L /var/lib/tailscale ]
+then
+  log_progress "Moving /var/lib/tailscale to mutable"
+  mkdir -p /mutable/tailscale
+  chmod 700 /mutable/tailscale
+  cp -a /var/lib/tailscale/. /mutable/tailscale/ 2>/dev/null || true
+  rm -rf /var/lib/tailscale
+  ln -s /mutable/tailscale /var/lib/tailscale
 fi
 
 # Create a configs directory for others to use

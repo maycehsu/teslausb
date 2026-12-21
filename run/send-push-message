@@ -116,5 +116,6 @@ log "$message"
 [ "${SLACK_ENABLED:-false}" = "true" ] && send_slack
 [ "${NOTIFICATION_COMMAND_ENABLED:-false}" = "true" ] && send_shell
 [ "${NTFY_ENABLED:-false}" = "true" ] && send_ntfy
+[ -x /root/bin/push-message-hook.sh ] && /root/bin/push-message-hook.sh "$type" "$title" "$message" &
 
 exit 0

@@ -960,6 +960,15 @@ headless_setup_progress_flash 4
 
 create_usb_drive_backing_files
 
+copy_script setup/pi/configure-wifi.sh /tmp
+/tmp/configure-wifi.sh
+
+copy_script setup/pi/configure-clock-sync.sh /tmp
+/tmp/configure-clock-sync.sh
+
+copy_script setup/pi/configure-tailscale.sh /tmp
+/tmp/configure-tailscale.sh
+
 if [ "$CONFIGURE_ARCHIVING" = true ]
 then
   setup_progress "calling configure.sh"

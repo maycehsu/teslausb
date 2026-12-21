@@ -89,7 +89,14 @@ function get_script () {
 function nm_connect_wifi () {
   IFS=". " read -r start_time _ < /proc/uptime
 
-  while ! nmcli device wifi connect "$SSID" password "$WIFIPASS" hidden yes
+  local -a nm_cmd=(nmcli device wifi connect "$SSID")
+  if [ -n "${WIFIPASS:-}" ]
+  then
+    nm_cmd+=(password "$WIFIPASS")
+  fi
+  nm_cmd+=(hidden yes)
+
+  while ! "${nm_cmd[@]}"
   do
     IFS=". " read -r now _ < /proc/uptime
     if [ $((now - start_time)) -gt 60 ]
@@ -104,7 +111,7 @@ function nm_connect_wifi () {
 
 function enable_wifi () {
   setup_progress "Detecting whether to configure wifi"
-  if [[ -n "$SSID" ]] && [[ -n "$WIFIPASS" ]]
+  if [[ -n "${SSID:-}" ]] && [[ "$SSID" != "your_ssid" ]]
   then
     if [ ! -e /teslausb/WIFI_ENABLED ]
     then
@@ -125,7 +132,12 @@ function enable_wifi () {
         setup_progress "Configuring wpa_supplicant"
         cp /teslausb/wpa_supplicant.conf.sample /teslausb/wpa_supplicant.conf
         sed -i -e "sTEMPSSID${SSID}g" /teslausb/wpa_supplicant.conf
-        sed -i -e "sTEMPPASS${WIFIPASS}g" /teslausb/wpa_supplicant.conf
+        if [ -n "${WIFIPASS:-}" ]
+        then
+          sed -i -e "sTEMPPASS${WIFIPASS}g" /teslausb/wpa_supplicant.conf
+        else
+          sed -i -e '/psk="TEMPPASS"/d' -e 's/key_mgmt=WPA-PSK/key_mgmt=NONE/' /teslausb/wpa_supplicant.conf
+        fi
         cp /teslausb/wpa_supplicant.conf /etc/wpa_supplicant/wpa_supplicant.conf
       fi
 

@@ -44,9 +44,17 @@ cleanup() {
 }
 trap cleanup EXIT
 
+BWLIMIT_VAL="${RSYNC_BWLIMIT:-}"
+if [ -z "$BWLIMIT_VAL" ] && [ -f "$ENV_FILE" ]; then
+  BWLIMIT_VAL="$(awk -F= '/^[[:space:]]*RSYNC_BWLIMIT=/{sub(/^[^=]*=/,""); gsub(/^["\047]|["\047]$/,""); print; exit}' "$ENV_FILE" 2>/dev/null || true)"
+fi
+
 SSH_ARGS=()
 if [ -n "$SSH_PORT_VAL" ]; then
   SSH_ARGS=(-e "ssh -p ${SSH_PORT_VAL} -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new")
+fi
+if [ -n "$BWLIMIT_VAL" ] && [[ "$BWLIMIT_VAL" =~ ^[0-9]+$ ]] && [ "$BWLIMIT_VAL" -gt 0 ]; then
+  SSH_ARGS+=(--bwlimit="${BWLIMIT_VAL}")
 fi
 
 while [ -n "${1+x}" ]
