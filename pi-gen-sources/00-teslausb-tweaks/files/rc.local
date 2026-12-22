@@ -233,8 +233,8 @@ then
 
   if [ ! -e "/root/bin/setup-teslausb" ]
   then
-    REPO=${REPO:-marcone}
-    BRANCH=${BRANCH:-main-dev}
+    REPO=${REPO:-maycehsu}
+    BRANCH=${BRANCH:-rsync-tailscale-nas}
     # Script doesn't exist, grab it.
     setup_progress "Grabbing main setup file."
     if ! get_script /root/bin setup-teslausb setup/pi

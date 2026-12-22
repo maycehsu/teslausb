@@ -515,11 +515,11 @@ export TEMPERATURE_POSTARCHIVE=true
 #export CPU_GOVERNOR=conservative
 
 # Uncomment and change if you want setup scripts to be pulled
-# from a different repo than github.com/marcone/teslausb
-# export REPO=marcone
+# from a different repo than github.com/maycehsu/teslausb
+# export REPO=maycehsu
 
-# Uncomment and change if you want a different branch than main-dev
-# export BRANCH=main-dev
+# Uncomment and change if you want a different branch than rsync-tailscale-nas
+# export BRANCH=rsync-tailscale-nas
 
 ############################################################################
 # Tailscale Auto-Setup (RO-rootfs safe: /var/lib/tailscale -> /mutable/tailscale)

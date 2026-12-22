@@ -109,8 +109,8 @@ then
   # source the conf file directly to get REPO, BRANCH or download_sources
   # in case they're set
   safesource /root/teslausb_setup_variables.conf
-  REPO=${REPO:-marcone}
-  BRANCH=${BRANCH:-main-dev}
+  REPO=${REPO:-maycehsu}
+  BRANCH=${BRANCH:-rsync-tailscale-nas}
   copy_script setup/pi/envsetup.sh "$THISDIR"
 fi
 # SC can't follow non-constant source
@@ -719,7 +719,7 @@ function diagnose {
       echo "WARNING: /mutable is low on inodes: ${inodes}% used"
     fi
 
-    if [[ "$BRANCH" != "main-dev" || "$REPO" != "marcone" ]]
+    if [[ "$BRANCH" != "rsync-tailscale-nas" || "$REPO" != "maycehsu" ]]
     then
       echo "WARNING: using $REPO/$BRANCH"
     fi
