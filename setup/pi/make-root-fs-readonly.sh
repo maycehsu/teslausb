@@ -112,14 +112,41 @@ then
   ln -s /mutable/var/lib/NetworkManager /var/lib/NetworkManager
 fi
 
-if [ -d /var/lib/tailscale ] && [ ! -L /var/lib/tailscale ]
+if [ -d /var/lib/tailscale ] || [ -L /var/lib/tailscale ]
 then
-  log_progress "Moving /var/lib/tailscale to mutable"
+  # Persist Tailscale state on /mutable with a bind mount. Do NOT use a symlink:
+  # tailscaled.service has StateDirectory=tailscale and systemd fails with
+  # 238/STATE_DIRECTORY ("Not a directory") when /var/lib/tailscale is a symlink.
+  log_progress "Persisting /var/lib/tailscale on mutable via bind mount"
   mkdir -p /mutable/tailscale
   chmod 700 /mutable/tailscale
-  cp -a /var/lib/tailscale/. /mutable/tailscale/ 2>/dev/null || true
-  rm -rf /var/lib/tailscale
-  ln -s /mutable/tailscale /var/lib/tailscale
+  if [ -L /var/lib/tailscale ]
+  then
+    rm -f /var/lib/tailscale
+  elif ! findmnt -n --mountpoint /var/lib/tailscale > /dev/null 2>&1
+  then
+    systemctl stop tailscaled > /dev/null 2>&1 || true
+    cp -a /var/lib/tailscale/. /mutable/tailscale/ 2>/dev/null || true
+    rm -rf /var/lib/tailscale
+  fi
+  mkdir -p /var/lib/tailscale
+  if ! grep -Eq '^[[:space:]]*/mutable/tailscale[[:space:]]+/var/lib/tailscale[[:space:]]' /etc/fstab
+  then
+    echo '/mutable/tailscale /var/lib/tailscale none bind,x-systemd.requires=mutable.mount 0 0' >> /etc/fstab
+  fi
+  mkdir -p /etc/systemd/system/tailscaled.service.d
+  cat <<EOF > /etc/systemd/system/tailscaled.service.d/10-teslausb-mutable.conf
+[Unit]
+After=mutable.mount var-lib-tailscale.mount
+Requires=mutable.mount var-lib-tailscale.mount
+RequiresMountsFor=/mutable/tailscale
+EOF
+  systemctl daemon-reload > /dev/null 2>&1 || true
+  if ! findmnt -n --mountpoint /var/lib/tailscale > /dev/null 2>&1
+  then
+    mount --bind /mutable/tailscale /var/lib/tailscale || log_progress "WARNING: bind mount of /var/lib/tailscale failed"
+  fi
+  systemctl try-restart tailscaled > /dev/null 2>&1 || true
 fi
 
 # Create a configs directory for others to use

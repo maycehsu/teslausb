@@ -161,8 +161,12 @@ class TestM3Setup(unittest.TestCase):
                     "TAILSCALE_EXTRA_ARGS": "--ssh",
                 },
             )
-            self.assertTrue(old_ts.is_symlink())
-            self.assertEqual(os.readlink(old_ts), "/mutable/tailscale")
+            # Must be a real directory (mountpoint for the bind mount), never a symlink:
+            # systemd StateDirectory=tailscale fails with 238/STATE_DIRECTORY on a symlink.
+            self.assertFalse(old_ts.is_symlink())
+            self.assertTrue(old_ts.is_dir())
+            fstab = (root / "etc/fstab").read_text()
+            self.assertIn("/mutable/tailscale /var/lib/tailscale none bind", fstab)
             mutable_ts = root / "mutable/tailscale"
             self.assertEqual(stat.S_IMODE(mutable_ts.stat().st_mode), 0o700)
             self.assertEqual((mutable_ts / "tailscaled.state").read_text(), "dummy-state")
@@ -171,6 +175,16 @@ class TestM3Setup(unittest.TestCase):
             self.assertTrue(dropin.is_file())
             self.assertIn("After=mutable.mount", dropin.read_text())
             self.assertIn("Requires=mutable.mount", dropin.read_text())
+            self.assertIn("var-lib-tailscale.mount", dropin.read_text())
+
+            # Idempotent re-run keeps a single fstab bind entry
+            self._run_script(
+                "setup/pi/configure-tailscale.sh",
+                {"TESLAUSB_ROOT": str(root), "TAILSCALE_ENABLED": "true"},
+            )
+            self.assertEqual(
+                (root / "etc/fstab").read_text().count("/mutable/tailscale /var/lib/tailscale"), 1
+            )
 
         # Disabled mode is a clean no-op
         with tempfile.TemporaryDirectory() as tmp:
@@ -180,6 +194,34 @@ class TestM3Setup(unittest.TestCase):
                 {"TESLAUSB_ROOT": str(root), "TAILSCALE_ENABLED": "false", "TAILSCALE_AUTHKEY": ""},
             )
             self.assertFalse((root / "mutable/tailscale").exists())
+
+    def test_03b_tailscale_legacy_symlink_is_converted_to_bind_mount(self):
+        """Regression: the old symlink layout broke tailscaled (238/STATE_DIRECTORY)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mutable_ts = root / "mutable/tailscale"
+            mutable_ts.mkdir(parents=True)
+            (mutable_ts / "tailscaled.state").write_text("persisted-state")
+            (root / "var/lib").mkdir(parents=True)
+            old_ts = root / "var/lib/tailscale"
+            old_ts.symlink_to("/mutable/tailscale")
+
+            self._run_script(
+                "setup/pi/configure-tailscale.sh",
+                {"TESLAUSB_ROOT": str(root), "TAILSCALE_ENABLED": "true"},
+            )
+            self.assertFalse(old_ts.is_symlink())
+            self.assertTrue(old_ts.is_dir())
+            self.assertEqual((mutable_ts / "tailscaled.state").read_text(), "persisted-state")
+            self.assertIn(
+                "/mutable/tailscale /var/lib/tailscale none bind",
+                (root / "etc/fstab").read_text(),
+            )
+
+        # make-root-fs-readonly.sh must not re-introduce the symlink
+        ro = (REPO_ROOT / "setup/pi/make-root-fs-readonly.sh").read_text()
+        self.assertNotIn("ln -s /mutable/tailscale /var/lib/tailscale", ro)
+        self.assertIn("mount --bind /mutable/tailscale /var/lib/tailscale", ro)
 
     def test_04_clock_sync_monotonic_and_http_date_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
