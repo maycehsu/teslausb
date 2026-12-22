@@ -11,33 +11,36 @@
 #
 # By default this script does nothing.
 
-# Print the IP address
-_IP=$(hostname -I) || true
-if [ "$_IP" ]
+if [ "${TESLAUSB_RC_LOCAL_FUNCTIONS_ONLY:-0}" != "1" ]
 then
-  printf "My IP address is %s\n" "$_IP"
-fi
-
-if [ ! -L /teslausb ]
-then
-  rm -rf /teslausb
-  if [ -d /boot/firmware ] && findmnt --fstab /boot/firmware &> /dev/null
+  # Print the IP address
+  _IP=$(hostname -I) || true
+  if [ "$_IP" ]
   then
-    ln -s /boot/firmware /teslausb
-  else
-    ln -s /boot /teslausb
+    printf "My IP address is %s\n" "$_IP"
+  fi
+
+  if [ ! -L /teslausb ]
+  then
+    rm -rf /teslausb
+    if [ -d /boot/firmware ] && findmnt --fstab /boot/firmware &> /dev/null
+    then
+      ln -s /boot/firmware /teslausb
+    else
+      ln -s /boot /teslausb
+    fi
+  fi
+
+  if [ -f /teslausb/run_once ]
+  then
+    cp /teslausb/run_once /tmp/
+    chmod +x /tmp/run_once
+    /tmp/run_once || echo "run_once failed"
+    mv /teslausb/run_once /teslausb/ran_once || true
   fi
 fi
 
-if [ -f /teslausb/run_once ]
-then
-  cp /teslausb/run_once /tmp/
-  chmod +x /tmp/run_once
-  /tmp/run_once || echo "run_once failed"
-  mv /teslausb/run_once /teslausb/ran_once || true
-fi
-
-SETUP_LOGFILE=/teslausb/teslausb-headless-setup.log
+SETUP_LOGFILE="${SETUP_LOGFILE:-/teslausb/teslausb-headless-setup.log}"
 
 function write_all_leds {
   for led in /sys/class/leds/*
@@ -86,32 +89,174 @@ function get_script () {
   chmod +x "$local_path/$name"
 }
 
-function nm_connect_wifi () {
-  IFS=". " read -r start_time _ < /proc/uptime
-
-  local -a nm_cmd=(nmcli device wifi connect "$SSID")
-  if [ -n "${WIFIPASS:-}" ]
+function is_placeholder_ssid () {
+  local s="${1:-}"
+  if [ -z "$s" ] || [ "$s" = "your_ssid" ]
   then
-    nm_cmd+=(password "$WIFIPASS")
+    return 0
   fi
-  nm_cmd+=(hidden yes)
+  case "$s" in
+    \<*\>) return 0 ;;
+  esac
+  return 1
+}
 
-  while ! "${nm_cmd[@]}"
+function collect_wifi_candidates () {
+  WIFI_CAND_SSIDS=()
+  WIFI_CAND_PASSES=()
+  WIFI_CAND_PRIOS=()
+
+  if ! is_placeholder_ssid "${SSID:-}"
+  then
+    WIFI_CAND_SSIDS+=("${SSID}")
+    WIFI_CAND_PASSES+=("${WIFIPASS:-}")
+    WIFI_CAND_PRIOS+=("${WIFI_PRIORITY:-100}")
+  fi
+
+  local idx ssid_var pass_var prio_var s_val p_val default_prio pr_val
+  for idx in 1 2 3 4 5 6 7 8 9 10
   do
-    IFS=". " read -r now _ < /proc/uptime
-    if [ $((now - start_time)) -gt 60 ]
+    ssid_var="WIFI_SSID_${idx}"
+    pass_var="WIFI_PASS_${idx}"
+    prio_var="WIFI_PRIORITY_${idx}"
+    s_val="${!ssid_var:-}"
+    if ! is_placeholder_ssid "$s_val"
     then
-      setup_progress "failed to connect to wifi after 60 seconds, exiting"
+      p_val="${!pass_var:-}"
+      default_prio=$((100 - (idx - 1) * 10))
+      if [ "$default_prio" -lt 10 ]; then default_prio=10; fi
+      pr_val="${!prio_var:-$default_prio}"
+      WIFI_CAND_SSIDS+=("$s_val")
+      WIFI_CAND_PASSES+=("$p_val")
+      WIFI_CAND_PRIOS+=("$pr_val")
+    fi
+  done
+}
+
+function nm_try_candidate () {
+  local cand_ssid="$1"
+  local cand_pass="$2"
+  local is_hidden="$3"
+  local -a nm_cmd=(nmcli device wifi connect "$cand_ssid")
+  if [ -n "$cand_pass" ]
+  then
+    nm_cmd+=(password "$cand_pass")
+  fi
+  if [ "$is_hidden" = "1" ]
+  then
+    nm_cmd+=(hidden yes)
+  fi
+  "${nm_cmd[@]}"
+}
+
+function nm_connect_wifi () {
+  local timeout="${WIFI_CONNECT_TIMEOUT:-120}"
+  local scan_sleep="${WIFI_SCAN_SLEEP:-2}"
+  local retry_sleep="${WIFI_RETRY_SLEEP:-5}"
+  local start_time=$SECONDS
+
+  rfkill unblock wifi &> /dev/null || true
+  nmcli radio wifi on &> /dev/null || true
+  nmcli device wifi rescan &> /dev/null || true
+  if [ "$scan_sleep" -gt 0 ] 2>/dev/null
+  then
+    sleep "$scan_sleep"
+  fi
+
+  while true
+  do
+    local visible_ssids=""
+    visible_ssids="$(nmcli -t -f SSID device wifi list 2>/dev/null || true)"
+
+    local -a fallback_indices=()
+    local i cand_ssid cand_pass
+
+    # Pass 1: try configured candidates that appear in the visible scan list first
+    for ((i=0; i<${#WIFI_CAND_SSIDS[@]}; i++))
+    do
+      cand_ssid="${WIFI_CAND_SSIDS[$i]}"
+      cand_pass="${WIFI_CAND_PASSES[$i]}"
+      if [ -n "$visible_ssids" ] && printf '%s\n' "$visible_ssids" | grep -Fxq -- "$cand_ssid"
+      then
+        setup_progress "Trying visible wifi SSID: ${cand_ssid}"
+        if nm_try_candidate "$cand_ssid" "$cand_pass" 0
+        then
+          setup_progress "Connected to wifi SSID: ${cand_ssid}"
+          return 0
+        fi
+      else
+        fallback_indices+=("$i")
+      fi
+    done
+
+    # Pass 2: fallback for candidates not seen in scan (hidden SSIDs or missed scan)
+    if [ "${#fallback_indices[@]}" -gt 0 ]
+    then
+      for i in "${fallback_indices[@]}"
+      do
+        cand_ssid="${WIFI_CAND_SSIDS[$i]}"
+        cand_pass="${WIFI_CAND_PASSES[$i]}"
+        setup_progress "Trying fallback wifi SSID (hidden/unscanned): ${cand_ssid}"
+        if nm_try_candidate "$cand_ssid" "$cand_pass" 1
+        then
+          setup_progress "Connected to wifi SSID: ${cand_ssid}"
+          return 0
+        fi
+      done
+    fi
+
+    if [ $((SECONDS - start_time)) -ge "$timeout" ]
+    then
+      setup_progress "failed to connect to wifi after ${timeout} seconds, exiting"
       return 1
     fi
     setup_progress "failed to connect to wifi, retrying"
-    sleep 5
+    if [ "$retry_sleep" -gt 0 ] 2>/dev/null
+    then
+      sleep "$retry_sleep"
+    fi
+    nmcli device wifi rescan &> /dev/null || true
   done
+}
+
+function write_wpa_supplicant_conf () {
+  local target_conf="$1"
+  local country="${WIFI_COUNTRY:-US}"
+  local i cand_ssid cand_pass cand_prio
+  {
+    echo "ctrl_interface=DIR=/var/run/wpa_supplicant GROUP=netdev"
+    echo "update_config=1"
+    echo "country=${country}"
+    echo ""
+    for ((i=0; i<${#WIFI_CAND_SSIDS[@]}; i++))
+    do
+      cand_ssid="${WIFI_CAND_SSIDS[$i]}"
+      cand_pass="${WIFI_CAND_PASSES[$i]}"
+      cand_prio="${WIFI_CAND_PRIOS[$i]}"
+      echo "network={"
+      echo "  ssid=\"${cand_ssid}\""
+      if [ -n "$cand_pass" ]
+      then
+        echo "  psk=\"${cand_pass}\""
+        echo "  key_mgmt=WPA-PSK"
+      else
+        echo "  key_mgmt=NONE"
+      fi
+      if [ -n "$cand_prio" ]
+      then
+        echo "  priority=${cand_prio}"
+      fi
+      echo "}"
+      echo ""
+    done
+  } > "$target_conf"
+  chmod 600 "$target_conf" || true
 }
 
 function enable_wifi () {
   setup_progress "Detecting whether to configure wifi"
-  if [[ -n "${SSID:-}" ]] && [[ "$SSID" != "your_ssid" ]]
+  collect_wifi_candidates
+  if [ "${#WIFI_CAND_SSIDS[@]}" -gt 0 ]
   then
     if [ ! -e /teslausb/WIFI_ENABLED ]
     then
@@ -130,21 +275,14 @@ function enable_wifi () {
         fi
       else
         setup_progress "Configuring wpa_supplicant"
-        cp /teslausb/wpa_supplicant.conf.sample /teslausb/wpa_supplicant.conf
-        sed -i -e "sTEMPSSID${SSID}g" /teslausb/wpa_supplicant.conf
-        if [ -n "${WIFIPASS:-}" ]
-        then
-          sed -i -e "sTEMPPASS${WIFIPASS}g" /teslausb/wpa_supplicant.conf
-        else
-          sed -i -e '/psk="TEMPPASS"/d' -e 's/key_mgmt=WPA-PSK/key_mgmt=NONE/' /teslausb/wpa_supplicant.conf
-        fi
+        write_wpa_supplicant_conf /teslausb/wpa_supplicant.conf
         cp /teslausb/wpa_supplicant.conf /etc/wpa_supplicant/wpa_supplicant.conf
       fi
 
       # set the host name now if possible, so it's effective immediately after the reboot
       local old_host_name
       old_host_name=$(cat /etc/hostname)
-      if [[ -n "$TESLAUSB_HOSTNAME" ]] && [[ "$TESLAUSB_HOSTNAME" != "$old_host_name" ]]
+      if [[ -n "${TESLAUSB_HOSTNAME:-}" ]] && [[ "$TESLAUSB_HOSTNAME" != "$old_host_name" ]]
       then
         local new_host_name="$TESLAUSB_HOSTNAME"
         sed -i -e "s/$old_host_name/$new_host_name/g" /etc/hosts
@@ -154,7 +292,7 @@ function enable_wifi () {
       dpkg-reconfigure -f noninteractive openssh-server
       rfkill unblock wifi &> /dev/null || true
       for i in /var/lib/systemd/rfkill/*:wlan ; do
-        echo 0 > "$i"
+        [ -e "$i" ] && echo 0 > "$i" || true
       done
       systemctl enable ssh
 
@@ -183,6 +321,11 @@ EOF
   # shellcheck disable=SC1090
   source "$1"
 }
+
+if [ "${TESLAUSB_RC_LOCAL_FUNCTIONS_ONLY:-0}" = "1" ]
+then
+  return 0 2>/dev/null || exit 0
+fi
 
 if [ -e "/teslausb/teslausb_setup_variables.conf" ]
 then
