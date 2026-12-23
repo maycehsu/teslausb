@@ -343,9 +343,27 @@ def build_openapi_spec():
                     "responses": {"200": {"description": "Acknowledged"}, "404": {"description": "Not found"}},
                 }
             },
+            "/api/v1/connectivity-logs": {
+                "get": {
+                    "summary": "Get structured network connectivity logs (Basic 5 milestones or Advanced full timeline)",
+                    "parameters": [
+                        {"name": "level", "in": "query", "schema": {"type": "string", "enum": ["basic", "advanced"], "default": "basic"}},
+                        {"name": "limit", "in": "query", "schema": {"type": "integer", "default": 100, "maximum": 500}},
+                        {"name": "since", "in": "query", "schema": {"type": "number", "description": "Optional unix epoch seconds filter"}},
+                    ],
+                    "responses": {"200": {"description": "Connectivity events + last disconnect summary"}},
+                }
+            },
+            "/api/v1/daemon/connectivity-logs": {
+                "post": {
+                    "summary": "Ingest structured connectivity events from Pi daemon (deduplicated by event id)",
+                    "security": [{"DaemonBearerAuth": []}],
+                    "responses": {"200": {"description": "Ingested counts"}, "400": {"description": "Invalid payload"}},
+                }
+            },
             "/api/v1/daemon/heartbeat": {
                 "post": {
-                    "summary": "Report Pi daemon telemetry (SSID, signal, upload state, synced pause state)",
+                    "summary": "Report Pi daemon telemetry (SSID, signal, Tailscale status, upload state, synced pause state)",
                     "security": [{"DaemonBearerAuth": []}],
                     "responses": {"200": {"description": "Presence updated"}},
                 }
@@ -388,6 +406,7 @@ def _status_payload(server):
         storage=storage,
         latest_wifi=latest_wifi,
         recent_hooks=ctrl.list_hook_events(limit=10),
+        connectivity_summary=ctrl.get_connectivity_summary(),
     )
 
 
@@ -416,6 +435,34 @@ def handle_api_v1(handler, method, raw_path, qs):
     # ---- Status & Stream ----
     if method == "GET" and sub == "status":
         handler._json(200, _status_payload(handler.server))
+        return True
+
+    if method == "GET" and sub == "connectivity-logs":
+        level = str(qs.get("level", "basic")).strip().lower()
+        if level not in ("basic", "advanced"):
+            handler._json(400, dict(error="level must be 'basic' or 'advanced'"))
+            return True
+        try:
+            limit = max(1, min(500, int(qs.get("limit", "100"))))
+        except ValueError:
+            limit = 100
+        since_epoch = None
+        if qs.get("since"):
+            try:
+                since_epoch = float(qs["since"])
+            except ValueError:
+                handler._json(400, dict(error="since must be a unix timestamp"))
+                return True
+        events = ctrl.list_connectivity_events(level=level, limit=limit, since_epoch=since_epoch)
+        handler._json(
+            200,
+            dict(
+                level=level,
+                count=len(events),
+                summary=ctrl.get_connectivity_summary(),
+                events=events,
+            ),
+        )
         return True
 
     if method == "GET" and sub == "stream":
@@ -736,6 +783,23 @@ def handle_api_v1(handler, method, raw_path, qs):
             return True
         presence = ctrl.update_heartbeat(body)
         handler._json(200, dict(ok=True, daemon=presence))
+        return True
+
+    if sub == "daemon/connectivity-logs" and method == "POST":
+        body, err = _read_json_body(handler, 524288)
+        if err:
+            handler._json(400, dict(error=err))
+            return True
+        events = body.get("events")
+        if not isinstance(events, list):
+            handler._json(400, dict(error="field 'events' (list) is required"))
+            return True
+        try:
+            stats = ctrl.ingest_connectivity_events(events)
+        except ValueError as e:
+            handler._json(400, dict(error=str(e)))
+            return True
+        handler._json(200, dict(ok=True, **stats))
         return True
 
     handler._json(404, dict(error="unknown api v1 endpoint"))

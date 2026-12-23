@@ -230,7 +230,7 @@ def partial_bytes(root):
     return total
 
 
-def build(src_obj, days):
+def build(src_obj, days, ctrl=None):
     raw = src_obj.fetch()
     ls = None
     if LIVE is not None:
@@ -269,7 +269,26 @@ def build(src_obj, days):
             k = c["kind"][5:]
             if k in marks: marks[k] = c["start"]
     live = live_view(ss, ls, raw.get("log_mtimes"), time.time())
-    return dict(live=live, sessions=ss, daily=daily, marks=marks, online=pi_online(raw["ts_status"]), last_seen=pi_last_seen(raw["ts_status"]),
+    ts_on = pi_online(raw["ts_status"])
+    ts_last = pi_last_seen(raw["ts_status"])
+    ts_meta = None
+    if ctrl is not None:
+        ds = ctrl.get_daemon_status()
+        if ds.get("tailscale_state") or ds.get("tailscale_hostname") or ds.get("tailscale_derp"):
+            ts_meta = dict(
+                hostname=ds.get("tailscale_hostname"),
+                state=ds.get("tailscale_state"),
+                derp=ds.get("tailscale_derp"),
+                online=ds.get("tailscale_online"),
+            )
+        if ts_on is None:
+            if ds.get("connected"):
+                ts_on = True if ds.get("tailscale_online") is None else bool(ds.get("tailscale_online"))
+                ts_last = ds.get("last_seen") or ts_last
+            elif ds.get("last_seen") is not None:
+                ts_on = False
+                ts_last = ds.get("last_seen")
+    return dict(live=live, sessions=ss, daily=daily, marks=marks, online=ts_on, last_seen=ts_last, ts_meta=ts_meta,
                 error=raw["error"], origin=raw["origin"], generated=int(time.time()), wifi=WF.parse(raw.get("wifi", "")))
 
 
@@ -906,7 +925,7 @@ def fold_start(fid, title_html, opened):
 FOLD_END = "</div></div></details>"
 
 
-def live_html(data, days, n, stats_open=False, recent_open=False, wifi_open=False):
+def live_html(data, days, n, stats_open=False, recent_open=False, wifi_open=False, ctrl=None, conn_level='basic'):
     ss = data["sessions"]; daily = data["daily"]; now = time.time()
     wrows = data.get("wifi") or []
     on = data["online"]
@@ -920,10 +939,19 @@ def live_html(data, days, n, stats_open=False, recent_open=False, wifi_open=Fals
     cands = [t for t in (data.get("last_seen"), data["marks"]["connect"], data["marks"]["disconnect"], last["end"] if last else None) if t]
     seen = "現在" if on else (ago(max(cands), now) if cands else "尚無紀錄")
     h.append("<h2>連線狀態 <small>teslausb → NAS</small></h2>")
-    h.append('<div class="hero"><div class="panel"><div class="k">Pi（Tailscale）</div><div style="margin:8px 0 10px">%s</div>'
+    ts_meta = data.get("ts_meta") or {}
+    ts_sub_parts = []
+    if ts_meta.get("hostname"):
+        ts_sub_parts.append(ts_meta["hostname"])
+    if ts_meta.get("state"):
+        ts_sub_parts.append(ts_meta["state"])
+    if ts_meta.get("derp"):
+        ts_sub_parts.append("DERP:" + str(ts_meta["derp"]))
+    ts_sub_html = (" <span class='muted' style='font-size:12px'>" + esc(" · ".join(ts_sub_parts)) + "</span>") if ts_sub_parts else ""
+    h.append('<div class="hero"><div class="panel"><div class="k">Pi（Tailscale）</div><div style="margin:8px 0 10px">%s%s</div>'
              '<div class="grid g2"><div><div class="k">最後上線</div><div class="v" style="font-size:16px">%s</div></div>'
              '<div><div class="k">最後連上 / 斷開標記</div><div class="v" style="font-size:13px;font-weight:500">%s<br>%s</div></div></div></div>' % (
-                 badge, esc(seen), esc(fmt_short(data["marks"]["connect"]) + " 連上"), esc(fmt_short(data["marks"]["disconnect"]) + " 斷開")))
+                 badge, ts_sub_html, esc(seen), esc(fmt_short(data["marks"]["connect"]) + " 連上"), esc(fmt_short(data["marks"]["disconnect"]) + " 斷開")))
     if last:
         running = last["status"] == "running"
         stalled = last["status"] == "stalled"
@@ -970,7 +998,7 @@ def live_html(data, days, n, stats_open=False, recent_open=False, wifi_open=Fals
     if not ss:
         h.append("<tr><td colspan='6' class='l muted'>尚無紀錄</td></tr>")
     h.append("</table></div>" + FOLD_END)
-    h.append(wifi_html(data, wifi_open))
+    h.append(wifi_html(data, wifi_open, ctrl=ctrl, conn_level=conn_level))
     # ---- daily
     h.append("<h2>每日統計</h2><details class='panel'><summary>展開 %d 天明細與圖表</summary><div class='wrap'><table><tr><th class='l'>日期</th><th>次數</th><th>連線</th><th>檔案</th><th>資料量</th><th>平均速度</th></tr>" % days)
     for d, t in reversed(list(daily.items())):
@@ -1041,12 +1069,119 @@ def wifi_chart_svg(rows):
     return "".join(out)
 
 
-def wifi_html(data, wifi_open=False):
+CONN_STEP_LABELS = {
+    "ssid_scan": ("① 掃描 SSID", ""),
+    "ssid_connected": ("② 連上 SSID", "ok"),
+    "tailscale_connected": ("③ 連上 Tailscale", "ok"),
+    "nas_connected": ("④ 連上 NAS", "ok"),
+    "error": ("⑤ 錯誤", "bad"),
+    "wifi_rssi_update": ("訊號更新", ""),
+    "ssid_scan_detail": ("掃描明細", ""),
+    "tailscale_detail": ("Tailscale 明細", ""),
+    "nas_retry": ("NAS 重試", "warn"),
+    "daemon_start": ("Daemon 啟動", ""),
+}
+
+FAILED_STEP_ZH = {
+    "ssid_scan": "掃描 SSID",
+    "ssid_connected": "連上 SSID",
+    "tailscale_connected": "連上 Tailscale",
+    "nas_connected": "連上 NAS",
+    "unknown": "未知步驟",
+}
+
+
+def _fmt_ts_sec(ts):
+    if not ts:
+        return "-"
+    try:
+        return time.strftime("%m/%d %H:%M:%S", time.localtime(float(ts)))
+    except Exception:
+        return str(ts)
+
+
+def conn_log_html(ctrl, conn_level="basic"):
+    if ctrl is None:
+        return ""
+    lvl = "advanced" if str(conn_level).lower() == "advanced" else "basic"
+    summary = ctrl.get_connectivity_summary()
+    events = ctrl.list_connectivity_events(level=lvl, limit=100 if lvl == "advanced" else 60)
+    counts = summary.get("counts") or {}
+    last_err = summary.get("last_error")
+
+    h = ["<div class='panel' id='connlog-panel' style='margin-bottom:10px'>"]
+    h.append(
+        "<div class='ctrl-head' style='margin-bottom:8px'>"
+        "<div style='font-weight:700;font-size:14px'>網路連線 Log <small class='muted'>基本 5 步驟 / 進階完整明細</small></div>"
+        "<div class='conn-tabs' role='tablist'>"
+        "<button type='button' class='cbtn sm%s' data-conn-level='basic' onclick=\"setConnLevel('basic')\">基本（%d）</button>"
+        "<button type='button' class='cbtn sm%s' data-conn-level='advanced' onclick=\"setConnLevel('advanced')\">進階（%d）</button>"
+        "</div></div>" % (
+            " primary" if lvl == "basic" else "",
+            counts.get("basic", 0),
+            " primary" if lvl == "advanced" else "",
+            counts.get("total", 0),
+        )
+    )
+    if last_err:
+        fstep = FAILED_STEP_ZH.get(last_err.get("failed_step") or "unknown", last_err.get("failed_step") or "未知步驟")
+        err_parts = [_fmt_ts_sec(last_err.get("ts_epoch"))]
+        if last_err.get("ssid"):
+            err_parts.append(str(last_err["ssid"]))
+        if last_err.get("rssi_dbm") is not None:
+            err_parts.append("%d dBm" % int(last_err["rssi_dbm"]))
+        if last_err.get("error"):
+            err_parts.append(str(last_err["error"]))
+        h.append(
+            "<div class='conn-err-banner'><strong>上次斷線步驟：%s</strong> <span class='muted'>（%s）</span></div>"
+            % (esc(fstep), esc(" · ".join(err_parts)))
+        )
+    if not events:
+        h.append("<div class='muted'>尚無結構化連線紀錄（Pi 下次連線或狀態變化後會自動回報）</div>")
+    else:
+        h.append("<div class='wrap'><table class='sess'><tr><th class='l'>時間（台北）</th><th class='l'>步驟</th><th class='l'>SSID / 訊號</th><th class='l'>說明 / 錯誤</th></tr>")
+        for ev in events:
+            step = ev.get("step") or ""
+            label, chip_cls = CONN_STEP_LABELS.get(step, (step, ""))
+            if step == "error":
+                fstep = FAILED_STEP_ZH.get(ev.get("failed_step") or "unknown", ev.get("failed_step") or "未知")
+                label = "⑤ 錯誤 · %s" % fstep
+            tier_tag = ""
+            if lvl == "advanced":
+                tier_tag = " <span class='muted' style='font-size:11px'>[%s]</span>" % ("基本" if ev.get("tier") == "basic" else "進階")
+            step_html = "<span class='chip %s'>%s</span>%s" % (chip_cls, esc(label), tier_tag)
+            ssid_txt = ev.get("ssid") or "-"
+            if ev.get("rssi_dbm") is not None:
+                ssid_sig = "%s (%d dBm)" % (ssid_txt, int(ev["rssi_dbm"]))
+            else:
+                ssid_sig = ssid_txt
+            detail_parts = []
+            if ev.get("error"):
+                detail_parts.append("<span class='conn-err-txt'>%s</span>" % esc(ev["error"]))
+            if ev.get("detail") and ev.get("detail") != ev.get("error"):
+                detail_parts.append(esc(ev["detail"]))
+            if lvl == "advanced" and ev.get("meta"):
+                meta_s = json.dumps(ev["meta"], ensure_ascii=False)
+                if len(meta_s) > 160:
+                    meta_s = meta_s[:157] + "..."
+                detail_parts.append("<div class='muted' style='font-size:11px'><code>%s</code></div>" % esc(meta_s))
+            detail_html = "<br>".join(detail_parts) if detail_parts else "<span class='muted'>-</span>"
+            row_cls = " class='conn-row-err'" if step == "error" else ""
+            h.append("<tr%s><td class='l' style='white-space:nowrap'>%s</td><td class='l'>%s</td><td class='l'>%s</td><td class='l'>%s</td></tr>" % (
+                row_cls, esc(_fmt_ts_sec(ev.get("ts_epoch"))), step_html, esc(ssid_sig), detail_html
+            ))
+        h.append("</table></div>")
+    h.append("</div>")
+    return "".join(h)
+
+
+def wifi_html(data, wifi_open=False, ctrl=None, conn_level="basic"):
     rows = data.get("wifi") or []
     # collapsible, collapsed by default
-    h = [fold_start("wififold", "<span class='fold-title'>Wi-Fi</span> <small>Pi 每次連上的 SSID 與訊號強度</small>", wifi_open)]
+    h = [fold_start("wififold", "<span class='fold-title'>Wi-Fi &amp; 網路連線 Log</span> <small>5 步驟連線紀錄（基本 / 進階）與訊號強度</small>", wifi_open)]
+    h.append(conn_log_html(ctrl, conn_level=conn_level))
     if not rows:
-        h.append("<div class='panel muted'>尚無資料（Pi 下次連上會帶回）</div>" + FOLD_END)
+        h.append("<div class='panel muted'>尚無歷史 Wi-Fi 訊號圖表資料（Pi 下次連上會帶回）</div>" + FOLD_END)
         return "".join(h)
     segs = WF.segments(rows)
     last = rows[-1]
@@ -1299,6 +1434,8 @@ var q=$('#q'); if(q)q.addEventListener('input',function(){
    the replaced DOM), is sent with /fragment/live so the refreshed fragment is rendered in that state (no flash), and is
    re-applied after every refresh. Each section is independent. */
 var foldOpen={statsfold:false, recentfold:false, wififold:false}, foldParam={statsfold:'stats', recentfold:'recent', wififold:'wifi'};
+var connLevel='basic';
+window.setConnLevel=function(lvl){connLevel=(lvl==='advanced')?'advanced':'basic'; foldOpen.wififold=true; tick();};
 function applyFolds(){for(var id in foldOpen){var d=document.getElementById(id); if(d&&live.contains(d)&&d.open!==foldOpen[id])d.open=foldOpen[id];}}
 /* periodic refresh: only the status/session area and the badges; the gallery and the player are never replaced */
 var live=$('#live'), pulse=$('#pulse'), stamp=$('#stamp'), busy=false, lastFull=0, lastEv=0, lastSig=null;
@@ -1308,6 +1445,7 @@ function tick(){
   if(busy||document.hidden)return; busy=true;
   var qs=(location.search||'').replace(/^\?/,'');
   for(var fid in foldOpen){if(foldOpen[fid])qs+=(qs?'&':'')+foldParam[fid]+'=1';}
+  if(connLevel==='advanced')qs+=(qs?'&':'')+'conn_level=advanced';
   fetch('/fragment/live'+(qs?'?'+qs:''),{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error(r.status);return r.text()})
   .then(function(t){
     var open=$$('details',live).map(function(d){return d.open});
@@ -1361,6 +1499,10 @@ CONTROL_CSS = """
 .ctrl-list{width:100%;border-collapse:collapse;font-size:12px;margin-top:6px}
 .ctrl-list td,.ctrl-list th{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left}
 .ctrl-msg{font-size:12px;color:var(--muted);margin-top:6px;min-height:16px}
+.conn-tabs{display:inline-flex;gap:6px;align-items:center}
+.conn-err-banner{background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.35);color:#ef4444;border-radius:10px;padding:8px 10px;font-size:12px;margin-bottom:8px}
+.conn-err-txt{color:#ef4444;font-weight:600}
+.conn-row-err{background:rgba(239,68,68,.06)}
 """
 
 def control_section(ctrl):
@@ -1373,6 +1515,11 @@ def control_section(ctrl):
     online_cls = "on" if d.get("connected") else "off"
     online_txt = "Pi Daemon 在線" if d.get("connected") else "Pi Daemon 離線"
     meta_parts = []
+    if d.get("tailscale_online") is not None:
+        ts_lbl = "Tailscale 在線" if d.get("tailscale_online") else "Tailscale 離線"
+        if d.get("tailscale_hostname"):
+            ts_lbl += " (%s)" % d["tailscale_hostname"]
+        meta_parts.append(esc(ts_lbl))
     if d.get("current_ssid"):
         meta_parts.append("Wi-Fi: %s" % esc(d["current_ssid"]))
     if d.get("signal_dbm") is not None:
@@ -1452,7 +1599,7 @@ def page(data, days, n, local=False, ctrl=None):
             "<footer>平均速度 = 上傳位元組 ÷ 實際傳資料的 rsync 連線時間（不含閒置與 0 位元組連線）；1 MB = 1048576 bytes。檔案數與資料量只算「完整傳完」的檔案（rsync 收完一個檔案才記錄，被中斷的那一個不算）；已在 NAS、只更新時間的檔案另外標示，不計入。完整度 = 傳輸前 Pi 預估要傳的資料（dry-run 清單）中已完整傳完的容量比例（只看容量，不看檔案數）。事件 = 一個 SentryClips 或 SavedClips 事件資料夾，事件內所有預計檔案都傳完才算完成。1 段 = 約一分鐘的影像，每個鏡頭各一個 mp4（同一資料夾內時間戳記 YYYY-MM-DD_HH-MM-SS 相同的檔案）；一個事件通常約有 10 段。不在事件資料夾內的片段（例如 RecentClips）另外以「＋N 段單獨片段」表示。event.json、thumb.png、event.mp4 只算檔案不算段。時間為台北時間。資料來源：%s。"
             "此頁唯讀，只有「套用為鎖車音效」會寫入選擇（含所選音量；調整後的音效存在監控程式自己的資料夾，不會改動音效資料夾）。</footer>"
             "</main><script>%s</script></body></html>") % (
-                CSS + MG.STORAGE_CSS + CONTROL_CSS, esc(time.strftime("%H:%M:%S")), control_section(ctrl), live_html(data, days, n), MG.storage_panel(CFG.state_dir()) if local else "", chime_section(local), esc(data["origin"]), JS + CONTROL_JS)
+                CSS + MG.STORAGE_CSS + CONTROL_CSS, esc(time.strftime("%H:%M:%S")), control_section(ctrl), live_html(data, days, n, ctrl=ctrl), MG.storage_panel(CFG.state_dir()) if local else "", chime_section(local), esc(data["origin"]), JS + CONTROL_JS)
 
 
 def to_json(data):
@@ -1621,8 +1768,19 @@ class H(BaseHTTPRequestHandler):
         except ValueError: days = 14
         try: n = max(1, min(500, int(q.get("n", 20))))
         except ValueError: n = 20
+        if path == "/web/connectivity-logs":
+            lvl = str(q.get("level", "basic")).strip().lower()
+            if lvl not in ("basic", "advanced"):
+                lvl = "basic"
+            try:
+                lim = max(1, min(500, int(q.get("limit", "100"))))
+            except ValueError:
+                lim = 100
+            evs = self.server.control.list_connectivity_events(level=lvl, limit=lim)
+            self._json(200, dict(level=lvl, count=len(evs), summary=self.server.control.get_connectivity_summary(), events=evs))
+            return
         if path in ("/", "/index.html"):
-            self._send(200, page(build(self.server.src, days), days, n, self._chime_ok(), self.server.control), "text/html; charset=utf-8")
+            self._send(200, page(build(self.server.src, days, self.server.control), days, n, self._chime_ok(), self.server.control), "text/html; charset=utf-8")
         elif path == "/cam":
             self._send(200, CV.cam_page(CSS, esc, CAM.CAM_ROOT), "text/html; charset=utf-8")
         elif path == "/api/cam/events":
@@ -1650,7 +1808,8 @@ class H(BaseHTTPRequestHandler):
             self._send_file(p, "video/mp4", "private, max-age=0, must-revalidate",
                             {"Content-Disposition": "attachment; filename=\"%s\"" % nm} if q.get("dl") == "1" else None)
         elif path == "/fragment/live":
-            self._send(200, live_html(build(self.server.src, days), days, n, q.get("stats") == "1", q.get("recent") == "1", q.get("wifi") == "1"), "text/html; charset=utf-8")
+            clvl = "advanced" if q.get("conn_level") == "advanced" else "basic"
+            self._send(200, live_html(build(self.server.src, days, self.server.control), days, n, q.get("stats") == "1", q.get("recent") == "1", q.get("wifi") == "1", ctrl=self.server.control, conn_level=clvl), "text/html; charset=utf-8")
         elif path == "/api/chime" and self._chime_ok():
             st = CH.status(); st["files"] = CH.list_files()
             self._send(200, json.dumps(st, ensure_ascii=False), "application/json; charset=utf-8")

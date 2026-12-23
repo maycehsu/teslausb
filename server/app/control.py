@@ -26,6 +26,10 @@ VALID_COMMAND_TYPES = (
 VALID_CATEGORIES = ("SentryClips", "SavedClips", "RecentClips")
 EVENT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
 DAEMON_ONLINE_TTL = 45.0
+CONN_EVENTS_MAX = 2000
+VALID_CONN_TIERS = ("basic", "advanced")
+BASIC_CONN_STEPS = ("ssid_scan", "ssid_connected", "tailscale_connected", "nas_connected", "error")
+VALID_FAILED_STEPS = ("ssid_scan", "ssid_connected", "tailscale_connected", "nas_connected", "unknown")
 
 
 def validate_event_ref(category, event_id):
@@ -113,6 +117,28 @@ class ControlStore:
                 )
                 """
             )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS connectivity_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_id TEXT NOT NULL UNIQUE,
+                    seq INTEGER NOT NULL DEFAULT 0,
+                    timestamp TEXT NOT NULL,
+                    ts_epoch REAL NOT NULL,
+                    tier TEXT NOT NULL,
+                    step TEXT NOT NULL,
+                    failed_step TEXT,
+                    ssid TEXT,
+                    rssi_dbm INTEGER,
+                    detail TEXT NOT NULL DEFAULT '',
+                    error TEXT,
+                    meta TEXT NOT NULL DEFAULT '{}',
+                    received_at REAL NOT NULL
+                )
+                """
+            )
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_conn_events_ts ON connectivity_events(ts_epoch DESC, seq DESC, id DESC)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_conn_events_tier_ts ON connectivity_events(tier, ts_epoch DESC, seq DESC, id DESC)")
             # Initialize default pause state if absent
             if cur.execute("SELECT 1 FROM kv WHERE key='upload_paused'").fetchone() is None:
                 default_pause = dict(paused=False, updated_at=None, updated_by="system", reason="")
@@ -176,7 +202,11 @@ class ControlStore:
         with self._lock:
             cur = self._kv_get("daemon_presence") or {}
             cur["last_seen"] = now
-            for k in ("daemon_version", "current_ssid", "signal_dbm", "freq", "rate", "upload_state", "synced_pause_state"):
+            for k in (
+                "daemon_version", "current_ssid", "signal_dbm", "freq", "rate",
+                "upload_state", "synced_pause_state",
+                "tailscale_online", "tailscale_state", "tailscale_ip", "tailscale_hostname", "tailscale_derp",
+            ):
                 if k in data and data[k] is not None:
                     cur[k] = data[k]
             # Accept "ssid" alias
@@ -204,6 +234,11 @@ class ControlStore:
                 rate=cur.get("rate"),
                 upload_state=cur.get("upload_state"),
                 synced_pause_state=cur.get("synced_pause_state"),
+                tailscale_online=cur.get("tailscale_online"),
+                tailscale_state=cur.get("tailscale_state"),
+                tailscale_ip=cur.get("tailscale_ip"),
+                tailscale_hostname=cur.get("tailscale_hostname"),
+                tailscale_derp=cur.get("tailscale_derp"),
             )
 
     # ---- Command queue ----
@@ -475,6 +510,172 @@ class ControlStore:
                 )
                 for r in rows
             ]
+
+    # ---- Structured network connectivity events (Basic & Advanced) ----
+    @staticmethod
+    def _row_to_conn_event(r):
+        if r is None:
+            return None
+        try:
+            meta = json.loads(r["meta"]) if r["meta"] else {}
+        except ValueError:
+            meta = {}
+        return dict(
+            id=r["event_id"],
+            seq=r["seq"],
+            timestamp=r["timestamp"],
+            ts_epoch=r["ts_epoch"],
+            tier=r["tier"],
+            step=r["step"],
+            failed_step=r["failed_step"],
+            ssid=r["ssid"],
+            rssi_dbm=r["rssi_dbm"],
+            detail=r["detail"],
+            error=r["error"],
+            meta=meta,
+            received_at=r["received_at"],
+        )
+
+    def ingest_connectivity_events(self, events):
+        if not isinstance(events, list):
+            raise ValueError("events must be a list")
+        if len(events) > 200:
+            raise ValueError("at most 200 events per batch")
+        now = time.time()
+        ingested = 0
+        duplicates = 0
+        rejected = 0
+        with self._lock:
+            cur = self._conn.cursor()
+            for idx, ev in enumerate(events):
+                if not isinstance(ev, dict):
+                    rejected += 1
+                    continue
+                step = str(ev.get("step") or "").strip()[:48]
+                if not step:
+                    rejected += 1
+                    continue
+                tier = str(ev.get("tier") or ("basic" if step in BASIC_CONN_STEPS else "advanced")).strip().lower()
+                if tier not in VALID_CONN_TIERS:
+                    tier = "basic" if step in BASIC_CONN_STEPS else "advanced"
+                try:
+                    seq = int(ev.get("seq", 0))
+                except (TypeError, ValueError):
+                    seq = 0
+                try:
+                    ts_epoch = float(ev.get("ts_epoch")) if ev.get("ts_epoch") is not None else now
+                except (TypeError, ValueError):
+                    ts_epoch = now
+                ts_str = str(ev.get("timestamp") or "").strip()[:40]
+                if not ts_str:
+                    ts_str = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts_epoch))
+                event_id = str(ev.get("id") or "").strip()[:120]
+                if not event_id:
+                    event_id = "srv-%d-%d-%s" % (int(ts_epoch * 1000), seq or idx, uuid.uuid4().hex[:8])
+                failed_step = ev.get("failed_step")
+                if failed_step is not None:
+                    failed_step = str(failed_step).strip()[:48] or None
+                elif step == "error":
+                    failed_step = "unknown"
+                ssid = ev.get("ssid")
+                if ssid is not None:
+                    ssid = str(ssid).strip()[:64] or None
+                    if ssid == "-":
+                        ssid = None
+                rssi_dbm = ev.get("rssi_dbm")
+                if rssi_dbm is not None and rssi_dbm != "" and rssi_dbm != "-":
+                    try:
+                        rssi_dbm = int(rssi_dbm)
+                    except (TypeError, ValueError):
+                        rssi_dbm = None
+                else:
+                    rssi_dbm = None
+                detail = str(ev.get("detail") or "")[:500]
+                error = ev.get("error")
+                if error is not None:
+                    error = str(error)[:500] or None
+                meta = ev.get("meta")
+                if not isinstance(meta, dict):
+                    meta = {}
+                cur.execute(
+                    """
+                    INSERT OR IGNORE INTO connectivity_events(
+                        event_id, seq, timestamp, ts_epoch, tier, step, failed_step,
+                        ssid, rssi_dbm, detail, error, meta, received_at
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        event_id, seq, ts_str, ts_epoch, tier, step, failed_step,
+                        ssid, rssi_dbm, detail, error, json.dumps(meta, ensure_ascii=False), now,
+                    ),
+                )
+                if cur.rowcount > 0:
+                    ingested += 1
+                else:
+                    duplicates += 1
+            if ingested > 0:
+                self._conn.execute(
+                    """
+                    DELETE FROM connectivity_events
+                    WHERE id NOT IN (
+                        SELECT id FROM connectivity_events
+                        ORDER BY ts_epoch DESC, seq DESC, id DESC
+                        LIMIT ?
+                    )
+                    """,
+                    (CONN_EVENTS_MAX,),
+                )
+                self._conn.commit()
+                self._bump()
+            total = self._conn.execute("SELECT COUNT(*) FROM connectivity_events").fetchone()[0]
+            return dict(ingested=ingested, duplicates=duplicates, rejected=rejected, total=total)
+
+    def list_connectivity_events(self, level="basic", limit=100, since_epoch=None):
+        lvl = str(level or "basic").strip().lower()
+        if lvl not in ("basic", "advanced", "all"):
+            lvl = "basic"
+        limit = max(1, min(500, int(limit)))
+        with self._lock:
+            where = []
+            params = []
+            if lvl == "basic":
+                where.append("tier = 'basic'")
+            if since_epoch is not None:
+                try:
+                    where.append("ts_epoch >= ?")
+                    params.append(float(since_epoch))
+                except (TypeError, ValueError):
+                    pass
+            sql = "SELECT * FROM connectivity_events"
+            if where:
+                sql += " WHERE " + " AND ".join(where)
+            sql += " ORDER BY ts_epoch DESC, seq DESC, id DESC LIMIT ?"
+            params.append(limit)
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
+            return [self._row_to_conn_event(r) for r in rows]
+
+    def get_connectivity_summary(self):
+        with self._lock:
+            err_row = self._conn.execute(
+                "SELECT * FROM connectivity_events WHERE step = 'error' ORDER BY ts_epoch DESC, seq DESC, id DESC LIMIT 1"
+            ).fetchone()
+            last_error = self._row_to_conn_event(err_row) if err_row else None
+            milestones = {}
+            for st in ("ssid_scan", "ssid_connected", "tailscale_connected", "nas_connected"):
+                row = self._conn.execute(
+                    "SELECT * FROM connectivity_events WHERE tier = 'basic' AND step = ? ORDER BY ts_epoch DESC, seq DESC, id DESC LIMIT 1",
+                    (st,),
+                ).fetchone()
+                milestones[st] = self._row_to_conn_event(row) if row else None
+            c_basic = self._conn.execute("SELECT COUNT(*) FROM connectivity_events WHERE tier = 'basic'").fetchone()[0]
+            c_adv = self._conn.execute("SELECT COUNT(*) FROM connectivity_events WHERE tier = 'advanced'").fetchone()[0]
+            c_err = self._conn.execute("SELECT COUNT(*) FROM connectivity_events WHERE step = 'error'").fetchone()[0]
+            return dict(
+                last_disconnect_step=(last_error.get("failed_step") or "unknown") if last_error else None,
+                last_error=last_error,
+                milestones=milestones,
+                counts=dict(basic=c_basic, advanced=c_adv, total=c_basic + c_adv, errors=c_err),
+            )
 
     def summary(self):
         with self._lock:

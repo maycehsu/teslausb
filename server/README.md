@@ -53,12 +53,28 @@ Host teslausb-nas
 - **Public**: `GET /api/v1/health`, `GET /api/v1/openapi.json`
 - **User / iOS App** (`Authorization: Bearer <API_TOKEN>`):
   - `GET /api/v1/status`, `GET /api/v1/stream` (SSE)
+  - `GET /api/v1/connectivity-logs?level=basic|advanced&limit=100` (Basic 5 milestones / Advanced full timeline)
   - `GET|PUT /api/v1/control/pause`
   - `GET|POST /api/v1/commands`, `GET|DELETE /api/v1/commands/{id}`
   - `GET|POST /api/v1/excludes`, `DELETE /api/v1/excludes/{category}/{event_id}`
   - `GET /api/v1/events`, `GET /api/v1/events/{category}/{event_id}`, `POST /api/v1/events/{category}/{event_id}/delete`
 - **Pi Daemon & Hooks** (`Authorization: Bearer <DAEMON_TOKEN>`):
   - `GET /api/v1/daemon/poll?timeout=25` (HTTP Long-Poll)
-  - `POST /api/v1/daemon/ack`, `POST /api/v1/daemon/heartbeat`
+  - `POST /api/v1/daemon/ack`, `POST /api/v1/daemon/heartbeat` (includes Tailscale status)
+  - `POST /api/v1/daemon/connectivity-logs` (deduplicated batch ingest)
   - `POST /api/v1/hooks/push-message` (structured JSON or generic `{value1, value2}`)
   - `POST /api/v1/hooks/lifecycle` (`connect`, `disconnect`, `plan`, `wifi`)
+
+## Connectivity Logs API Contract (Web Dashboard & iOS App)
+
+### `GET /api/v1/connectivity-logs?level=basic|advanced&limit=100&since=<unix_epoch>`
+- Auth: `Authorization: Bearer <API_TOKEN>` (Web Dashboard also exposes read-only `GET /web/connectivity-logs`).
+- `level=basic` returns only the 5 core milestones (`tier == "basic"`):
+  1. `ssid_scan` — scanned Wi-Fi SSID(s) with `rssi_dbm` (candidates list in `meta.candidates`)
+  2. `ssid_connected` — connected to Wi-Fi SSID with `rssi_dbm`
+  3. `tailscale_connected` — Tailscale online (`meta.backend_state`, `meta.hostname`, `meta.derp`)
+  4. `nas_connected` — NAS server heartbeat reachable (`meta.latency_ms`)
+  5. `error` — error at any step, with `failed_step` (`ssid_scan` | `ssid_connected` | `tailscale_connected` | `nas_connected` | `unknown`) and `error` message
+- `level=advanced` returns both `basic` and `advanced` events (`wifi_rssi_update`, `ssid_scan_detail`, `tailscale_detail`, `nas_retry`, etc.).
+- Response fields: `{ level, count, summary: { last_disconnect_step, last_error, milestones: { ssid_scan, ssid_connected, tailscale_connected, nas_connected }, counts: { basic, advanced, total, errors } }, events: [ { id, seq, timestamp, ts_epoch, tier, step, failed_step, ssid, rssi_dbm, detail, error, meta, received_at } ] }`.
+- `GET /api/v1/status` also includes `connectivity_summary` and `daemon.tailscale_online` / `daemon.tailscale_state` / `daemon.tailscale_ip` / `daemon.tailscale_hostname` / `daemon.tailscale_derp`.

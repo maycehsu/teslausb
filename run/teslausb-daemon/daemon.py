@@ -14,6 +14,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -28,6 +29,9 @@ VALID_CATEGORIES = ("SavedClips", "SentryClips")
 EVENT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
 WIFI_MAX_BYTES = 2 * 1024 * 1024
 WIFI_PUSH_CHUNK = 64 * 1024
+CONN_LOG_MAX_EVENTS = 1000
+CONN_PUSH_BATCH = 100
+CONN_RSSI_DELTA_DBM = 5
 
 LOG = logging.getLogger("teslausb-daemon")
 
@@ -186,6 +190,30 @@ class DaemonController:
         self._poll_version = None
         self._last_wifi_key = ""
         self._last_wifi_beat = 0.0
+        self.conn_events_file = os.path.join(self.state_dir, "connectivity_events.jsonl")
+        self.conn_state_file = os.path.join(self.state_dir, "connectivity_state.json")
+        self._conn_lock = threading.RLock()
+        try:
+            self._node_id = re.sub(r"[^A-Za-z0-9._-]+", "-", socket.gethostname())[:40] or "teslausb"
+        except Exception:
+            self._node_id = "teslausb"
+        self._boot_ts = int(time.time())
+        self._last_heartbeat_error = None
+        self._last_heartbeat_latency_ms = None
+        self._conn_tracker = {
+            "initialized": False,
+            "wifi_ssid": None,
+            "wifi_rssi": None,
+            "ts_online": None,
+            "ts_state": None,
+            "ts_derp": None,
+            "nas_up": None,
+            "last_scan_sig": "",
+            "last_scan_ts": 0.0,
+            "last_rssi_log_ts": 0.0,
+            "last_error_key": "",
+            "last_nas_retry_ts": 0.0,
+        }
 
     # ---- HTTP client ----
     def api_request(self, method, path, body=None, timeout=10):
@@ -766,13 +794,475 @@ class DaemonController:
             LOG.debug("push_wifi_log failed: %s", e)
         return 0
 
-    def send_heartbeat(self, sample):
-        sig_val = None
+    @staticmethod
+    def _parse_int_or_none(val):
+        if val is None or val == "" or val == "-":
+            return None
         try:
-            if sample["signal_dbm"] != "-":
-                sig_val = int(sample["signal_dbm"])
-        except ValueError:
-            pass
+            return int(float(val))
+        except (TypeError, ValueError):
+            return None
+
+    def scan_wifi(self, active=False):
+        """Scan nearby Wi-Fi SSIDs and RSSI (dBm). Passive dump by default to avoid disrupting active link."""
+        iface = self.cfg["wifi_iface"]
+        best = {}
+        err_msg = None
+        if shutil.which("iw"):
+            cmd = "iw dev %s %s" % (shlex.quote(iface), "scan" if active else "scan dump")
+            try:
+                rc, out, err = run_cmd(cmd, timeout=10)
+                if rc == 0 and out:
+                    cur_sig = None
+                    cur_freq = None
+                    for raw in out.splitlines():
+                        line = raw.strip()
+                        if line.startswith("BSS "):
+                            cur_sig = None
+                            cur_freq = None
+                        elif line.startswith("freq:"):
+                            cur_freq = self._parse_int_or_none(line.split(":", 1)[1].strip())
+                        elif line.startswith("signal:"):
+                            m = re.search(r"(-?\d+(?:\.\d+)?)", line)
+                            if m:
+                                cur_sig = int(round(float(m.group(1))))
+                        elif line.startswith("SSID:"):
+                            ssid = line.split(":", 1)[1].strip().replace("\t", " ")[:64]
+                            if ssid:
+                                prev = best.get(ssid)
+                                if prev is None or (cur_sig is not None and (prev["rssi_dbm"] is None or cur_sig > prev["rssi_dbm"])):
+                                    best[ssid] = {"ssid": ssid, "rssi_dbm": cur_sig, "freq": cur_freq}
+                elif rc != 0:
+                    err_msg = err or ("iw scan rc=%d" % rc)
+            except Exception as e:
+                err_msg = str(e)
+        if not best and shutil.which("nmcli"):
+            try:
+                rescan = "yes" if active else "no"
+                rc, out, err = run_cmd("nmcli -t -f SSID,SIGNAL,FREQ dev wifi list --rescan %s" % rescan, timeout=10)
+                if rc == 0 and out:
+                    err_msg = None
+                    for raw in out.splitlines():
+                        parts = raw.rsplit(":", 2)
+                        if len(parts) != 3:
+                            continue
+                        ssid = parts[0].strip().replace("\t", " ")[:64]
+                        if not ssid:
+                            continue
+                        pct = self._parse_int_or_none(parts[1])
+                        # Approximate dBm from nmcli 0..100 quality if iw was not available
+                        sig = int(round((pct / 2.0) - 100.0)) if pct is not None else None
+                        m_f = re.search(r"(\d+)", parts[2])
+                        freq = int(m_f.group(1)) if m_f else None
+                        prev = best.get(ssid)
+                        if prev is None or (sig is not None and (prev["rssi_dbm"] is None or sig > prev["rssi_dbm"])):
+                            best[ssid] = {"ssid": ssid, "rssi_dbm": sig, "freq": freq}
+                elif rc != 0 and not err_msg:
+                    err_msg = err or ("nmcli scan rc=%d" % rc)
+            except Exception as e:
+                if not err_msg:
+                    err_msg = str(e)
+        networks = sorted(
+            best.values(),
+            key=lambda x: (x["rssi_dbm"] is not None, x["rssi_dbm"] if x["rssi_dbm"] is not None else -999),
+            reverse=True,
+        )
+        ok = (len(networks) > 0) or (err_msg is None)
+        return {"ok": ok, "networks": networks, "error": err_msg}
+
+    def sample_tailscale(self):
+        """Query local tailscaled status via tailscale status --json."""
+        ts_bin = shutil.which("tailscale") or ("/usr/bin/tailscale" if os.path.exists("/usr/bin/tailscale") else None)
+        if not ts_bin:
+            return {
+                "available": False,
+                "online": None,
+                "state": None,
+                "ip": None,
+                "hostname": None,
+                "derp": None,
+                "health": [],
+                "error": None,
+            }
+        try:
+            rc, out, err = run_cmd("%s status --json" % shlex.quote(ts_bin), timeout=5)
+            if rc != 0 or not out:
+                return {
+                    "available": True,
+                    "online": False,
+                    "state": "Error",
+                    "ip": None,
+                    "hostname": None,
+                    "derp": None,
+                    "health": [],
+                    "error": err or ("tailscale status rc=%d" % rc),
+                }
+            data = json.loads(out)
+            backend_state = data.get("BackendState") or "Unknown"
+            self_node = data.get("Self") or {}
+            online = (backend_state == "Running") and bool(self_node.get("Online"))
+            ips = self_node.get("TailscaleIPs") or []
+            ts_ip = ips[0] if ips else None
+            hostname = self_node.get("HostName") or None
+            derp = self_node.get("Relay") or None
+            health = data.get("Health") or []
+            return {
+                "available": True,
+                "online": online,
+                "state": backend_state,
+                "ip": ts_ip,
+                "hostname": hostname,
+                "derp": derp,
+                "health": health if isinstance(health, list) else [],
+                "error": None if online else ("Tailscale %s" % backend_state),
+            }
+        except Exception as e:
+            return {
+                "available": True,
+                "online": False,
+                "state": "Error",
+                "ip": None,
+                "hostname": None,
+                "derp": None,
+                "health": [],
+                "error": str(e),
+            }
+
+    # ---- Structured connectivity event ring buffer (offline-safe under STATE_DIR) ----
+    def _read_conn_state(self):
+        st = read_json(self.conn_state_file, None)
+        if not isinstance(st, dict):
+            return {"seq": 0, "acked_seq": 0}
+        return {
+            "seq": int(st.get("seq", 0)),
+            "acked_seq": int(st.get("acked_seq", 0)),
+        }
+
+    def _write_conn_state(self, st):
+        atomic_write_json(self.conn_state_file, {"seq": int(st["seq"]), "acked_seq": int(st["acked_seq"])})
+
+    def emit_connectivity_event(
+        self,
+        tier,
+        step,
+        ssid=None,
+        rssi_dbm=None,
+        detail="",
+        error=None,
+        failed_step=None,
+        meta=None,
+        ts_epoch=None,
+    ):
+        """Append one structured connectivity event to STATE_DIR bounded ring buffer."""
+        now = float(ts_epoch) if ts_epoch is not None else time.time()
+        tier_norm = "basic" if str(tier).lower() == "basic" else "advanced"
+        ssid_norm = None if (ssid is None or ssid == "" or ssid == "-") else str(ssid)[:64]
+        rssi_norm = self._parse_int_or_none(rssi_dbm)
+        with self._conn_lock:
+            st = self._read_conn_state()
+            seq = st["seq"] + 1
+            st["seq"] = seq
+            ev = {
+                "id": "%s-%d-%d" % (self._node_id, self._boot_ts, seq),
+                "seq": seq,
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+                "ts_epoch": round(now, 3),
+                "tier": tier_norm,
+                "step": str(step)[:48],
+                "failed_step": str(failed_step)[:48] if failed_step else ("unknown" if step == "error" else None),
+                "ssid": ssid_norm,
+                "rssi_dbm": rssi_norm,
+                "detail": str(detail or "")[:500],
+                "error": str(error)[:500] if error else None,
+                "meta": meta if isinstance(meta, dict) else {},
+            }
+            try:
+                os.makedirs(self.state_dir, exist_ok=True)
+                with open(self.conn_events_file, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(ev, ensure_ascii=False) + "\n")
+                # Keep ring buffer bounded to CONN_LOG_MAX_EVENTS
+                with open(self.conn_events_file, "r", encoding="utf-8") as f:
+                    lines = f.readlines()
+                if len(lines) > CONN_LOG_MAX_EVENTS:
+                    atomic_write_text(self.conn_events_file, "".join(lines[-CONN_LOG_MAX_EVENTS:]))
+                self._write_conn_state(st)
+            except OSError as e:
+                LOG.warning("Could not write connectivity_events.jsonl: %s", e)
+            return ev
+
+    def read_connectivity_events(self, since_seq=0):
+        with self._conn_lock:
+            if not os.path.isfile(self.conn_events_file):
+                return []
+            out = []
+            try:
+                with open(self.conn_events_file, "r", encoding="utf-8") as f:
+                    for raw in f:
+                        line = raw.strip()
+                        if not line:
+                            continue
+                        try:
+                            ev = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(ev, dict) and int(ev.get("seq", 0)) > int(since_seq):
+                            out.append(ev)
+            except OSError:
+                return []
+            return out
+
+    def push_connectivity_events(self):
+        """Sync unsent structured connectivity events to POST /api/v1/daemon/connectivity-logs."""
+        if not self.cfg["server_url"] or not os.path.isfile(self.conn_events_file):
+            return 0
+        pushed = 0
+        while True:
+            with self._conn_lock:
+                st = self._read_conn_state()
+                acked = st["acked_seq"]
+                pending = self.read_connectivity_events(since_seq=acked)
+            if not pending:
+                break
+            batch = pending[:CONN_PUSH_BATCH]
+            try:
+                status, _ = self.api_request(
+                    "POST",
+                    "/api/v1/daemon/connectivity-logs",
+                    {"events": batch},
+                    timeout=10,
+                )
+                if status == 200:
+                    new_acked = int(batch[-1]["seq"])
+                    with self._conn_lock:
+                        cur_st = self._read_conn_state()
+                        if new_acked > cur_st["acked_seq"]:
+                            cur_st["acked_seq"] = new_acked
+                            self._write_conn_state(cur_st)
+                    pushed += len(batch)
+                    if len(batch) < CONN_PUSH_BATCH:
+                        break
+                else:
+                    break
+            except Exception as e:
+                LOG.debug("push_connectivity_events failed: %s", e)
+                break
+        return pushed
+
+    def evaluate_connectivity(self, wifi_sample, ts_sample, nas_up, nas_error=None, scan_result=None, now=None):
+        """Evaluate the 4 connectivity milestones + errors and emit Basic/Advanced events without steady-state spam."""
+        t = float(now) if now is not None else time.time()
+        tr = self._conn_tracker
+        emitted = []
+
+        ssid = None if (not wifi_sample or wifi_sample.get("ssid") in (None, "", "-")) else str(wifi_sample["ssid"])
+        rssi = self._parse_int_or_none(wifi_sample.get("signal_dbm") if wifi_sample else None)
+        freq = wifi_sample.get("freq") if wifi_sample else None
+        rate = wifi_sample.get("rate") if wifi_sample else None
+        wifi_connected = ssid is not None
+
+        # Step 1: SSID scan
+        if scan_result is not None:
+            nets = scan_result.get("networks") or []
+            if scan_result.get("ok") and nets:
+                top = nets[0]
+                sig_key = "%s:%s" % (top.get("ssid"), top.get("rssi_dbm"))
+                should_basic = (not tr["initialized"]) or (not wifi_connected and (sig_key != tr["last_scan_sig"] or (t - tr["last_scan_ts"]) >= 120.0))
+                if should_basic:
+                    emitted.append(self.emit_connectivity_event(
+                        "basic",
+                        "ssid_scan",
+                        ssid=top.get("ssid"),
+                        rssi_dbm=top.get("rssi_dbm"),
+                        detail="Scanned %d SSID(s); strongest %s (%s dBm)" % (
+                            len(nets), top.get("ssid"), top.get("rssi_dbm") if top.get("rssi_dbm") is not None else "?"
+                        ),
+                        meta={"candidates": nets[:8]},
+                        ts_epoch=t,
+                    ))
+                    tr["last_scan_sig"] = sig_key
+                    tr["last_scan_ts"] = t
+                elif sig_key != tr["last_scan_sig"]:
+                    emitted.append(self.emit_connectivity_event(
+                        "advanced",
+                        "ssid_scan_detail",
+                        ssid=top.get("ssid"),
+                        rssi_dbm=top.get("rssi_dbm"),
+                        detail="Background scan: %d SSID(s)" % len(nets),
+                        meta={"candidates": nets[:8]},
+                        ts_epoch=t,
+                    ))
+                    tr["last_scan_sig"] = sig_key
+                    tr["last_scan_ts"] = t
+            elif (not scan_result.get("ok")) or (not wifi_connected and not nets):
+                scan_err = scan_result.get("error") or "No Wi-Fi SSIDs found in scan"
+                err_key = "ssid_scan:%s" % scan_err
+                if tr["last_error_key"] != err_key:
+                    emitted.append(self.emit_connectivity_event(
+                        "basic",
+                        "error",
+                        failed_step="ssid_scan",
+                        error=scan_err,
+                        detail="SSID scan failed",
+                        ts_epoch=t,
+                    ))
+                    tr["last_error_key"] = err_key
+
+        # Step 2: SSID connected / disconnected
+        prev_ssid = tr["wifi_ssid"]
+        prev_rssi = tr["wifi_rssi"]
+        if wifi_connected:
+            if prev_ssid != ssid:
+                emitted.append(self.emit_connectivity_event(
+                    "basic",
+                    "ssid_connected",
+                    ssid=ssid,
+                    rssi_dbm=rssi,
+                    detail="Connected to %s (%s dBm)" % (ssid, rssi if rssi is not None else "?"),
+                    meta={"freq": None if freq == "-" else freq, "rate": None if rate == "-" else rate},
+                    ts_epoch=t,
+                ))
+                tr["last_rssi_log_ts"] = t
+                if tr["last_error_key"].startswith(("ssid_scan:", "ssid_connected:")):
+                    tr["last_error_key"] = ""
+            else:
+                rssi_changed = (rssi is not None and prev_rssi is not None and abs(rssi - prev_rssi) >= CONN_RSSI_DELTA_DBM)
+                beat_due = (t - tr["last_rssi_log_ts"]) >= self.cfg["wifi_beat_interval"]
+                if rssi_changed or beat_due:
+                    emitted.append(self.emit_connectivity_event(
+                        "advanced",
+                        "wifi_rssi_update",
+                        ssid=ssid,
+                        rssi_dbm=rssi,
+                        detail="Wi-Fi signal %s dBm (freq=%s, rate=%s)" % (
+                            rssi if rssi is not None else "?", freq, rate
+                        ),
+                        meta={"freq": None if freq == "-" else freq, "rate": None if rate == "-" else rate},
+                        ts_epoch=t,
+                    ))
+                    tr["last_rssi_log_ts"] = t
+        else:
+            if prev_ssid is not None:
+                err_msg = "Wi-Fi disconnected (was %s)" % prev_ssid
+                err_key = "ssid_connected:%s" % prev_ssid
+                emitted.append(self.emit_connectivity_event(
+                    "basic",
+                    "error",
+                    failed_step="ssid_connected",
+                    ssid=prev_ssid,
+                    rssi_dbm=prev_rssi,
+                    error=err_msg,
+                    detail=err_msg,
+                    ts_epoch=t,
+                ))
+                tr["last_error_key"] = err_key
+        tr["wifi_ssid"] = ssid
+        tr["wifi_rssi"] = rssi
+
+        # Step 3: Tailscale connected / error
+        ts_avail = bool(ts_sample and ts_sample.get("available"))
+        ts_online = bool(ts_sample.get("online")) if ts_avail else None
+        ts_state = ts_sample.get("state") if ts_avail else None
+        ts_derp = ts_sample.get("derp") if ts_avail else None
+        if ts_avail:
+            if ts_online:
+                if tr["ts_online"] is not True:
+                    emitted.append(self.emit_connectivity_event(
+                        "basic",
+                        "tailscale_connected",
+                        ssid=ssid,
+                        rssi_dbm=rssi,
+                        detail="Tailscale connected (%s, state=%s, DERP=%s)" % (
+                            ts_sample.get("hostname") or self._node_id, ts_state, ts_derp or "direct"
+                        ),
+                        meta={
+                            "backend_state": ts_state,
+                            "hostname": ts_sample.get("hostname"),
+                            "derp": ts_derp,
+                        },
+                        ts_epoch=t,
+                    ))
+                    if tr["last_error_key"].startswith("tailscale_connected:"):
+                        tr["last_error_key"] = ""
+                elif ts_derp != tr["ts_derp"] or ts_state != tr["ts_state"]:
+                    emitted.append(self.emit_connectivity_event(
+                        "advanced",
+                        "tailscale_detail",
+                        ssid=ssid,
+                        rssi_dbm=rssi,
+                        detail="Tailscale transition (state=%s, DERP=%s)" % (ts_state, ts_derp or "direct"),
+                        meta={"backend_state": ts_state, "derp": ts_derp},
+                        ts_epoch=t,
+                    ))
+            else:
+                ts_err = ts_sample.get("error") or ("Tailscale offline (state=%s)" % (ts_state or "Unknown"))
+                err_key = "tailscale_connected:%s" % ts_err
+                if (tr["ts_online"] is True or wifi_connected) and tr["last_error_key"] != err_key:
+                    emitted.append(self.emit_connectivity_event(
+                        "basic",
+                        "error",
+                        failed_step="tailscale_connected",
+                        ssid=ssid,
+                        rssi_dbm=rssi,
+                        error=ts_err,
+                        detail="Tailscale not connected",
+                        meta={"backend_state": ts_state},
+                        ts_epoch=t,
+                    ))
+                    tr["last_error_key"] = err_key
+            tr["ts_online"] = ts_online
+            tr["ts_state"] = ts_state
+            tr["ts_derp"] = ts_derp
+
+        # Step 4: NAS server connected / error
+        ts_ready_for_nas = (ts_online is True) if ts_avail else wifi_connected
+        if nas_up:
+            if tr["nas_up"] is not True:
+                lat = self._last_heartbeat_latency_ms
+                emitted.append(self.emit_connectivity_event(
+                    "basic",
+                    "nas_connected",
+                    ssid=ssid,
+                    rssi_dbm=rssi,
+                    detail="NAS server connected%s" % ((" (%d ms)" % lat) if lat is not None else ""),
+                    meta={"latency_ms": lat},
+                    ts_epoch=t,
+                ))
+                if tr["last_error_key"].startswith("nas_connected:"):
+                    tr["last_error_key"] = ""
+        else:
+            if self.cfg["server_url"] and ts_ready_for_nas:
+                n_err = nas_error or self._last_heartbeat_error or "NAS server unreachable"
+                err_key = "nas_connected:%s" % n_err[:80]
+                if tr["nas_up"] is True or tr["last_error_key"] != err_key:
+                    emitted.append(self.emit_connectivity_event(
+                        "basic",
+                        "error",
+                        failed_step="nas_connected",
+                        ssid=ssid,
+                        rssi_dbm=rssi,
+                        error=n_err,
+                        detail="NAS server heartbeat failed",
+                        ts_epoch=t,
+                    ))
+                    tr["last_error_key"] = err_key
+                    tr["last_nas_retry_ts"] = t
+                elif (t - tr["last_nas_retry_ts"]) >= 60.0:
+                    emitted.append(self.emit_connectivity_event(
+                        "advanced",
+                        "nas_retry",
+                        ssid=ssid,
+                        rssi_dbm=rssi,
+                        error=n_err,
+                        detail="NAS server still unreachable (retrying)",
+                        ts_epoch=t,
+                    ))
+                    tr["last_nas_retry_ts"] = t
+        tr["nas_up"] = bool(nas_up)
+        tr["initialized"] = True
+        return emitted
+
+    def send_heartbeat(self, sample, ts_sample=None):
+        sig_val = self._parse_int_or_none(sample.get("signal_dbm") if sample else None)
         body = {
             "daemon_version": DAEMON_VERSION,
             "current_ssid": None if sample["ssid"] == "-" else sample["ssid"],
@@ -782,8 +1272,25 @@ class DaemonController:
             "upload_state": "uploading" if self.is_upload_active() else "idle",
             "synced_pause_state": self.get_pause_state().get("paused", False),
         }
-        status, _ = self.api_request("POST", "/api/v1/daemon/heartbeat", body, timeout=8)
-        return status == 200
+        if ts_sample and ts_sample.get("available"):
+            body["tailscale_online"] = ts_sample.get("online")
+            body["tailscale_state"] = ts_sample.get("state")
+            body["tailscale_ip"] = ts_sample.get("ip")
+            body["tailscale_hostname"] = ts_sample.get("hostname")
+            body["tailscale_derp"] = ts_sample.get("derp")
+        t0 = time.monotonic()
+        try:
+            status, _ = self.api_request("POST", "/api/v1/daemon/heartbeat", body, timeout=8)
+            self._last_heartbeat_latency_ms = int(round((time.monotonic() - t0) * 1000))
+            if status == 200:
+                self._last_heartbeat_error = None
+                return True
+            self._last_heartbeat_error = "HTTP %d" % status
+            return False
+        except Exception as e:
+            self._last_heartbeat_latency_ms = int(round((time.monotonic() - t0) * 1000))
+            self._last_heartbeat_error = str(e)
+            raise
 
     # ---- Worker loops ----
     def poll_loop(self):
@@ -819,15 +1326,26 @@ class DaemonController:
         interval = max(1.0, self.cfg["heartbeat_interval"])
         while not self._stop_event.is_set():
             sample = self.sample_wifi()
+            wifi_disconnected = (sample.get("ssid") in (None, "", "-"))
+            scan_res = None
+            if (not self._conn_tracker["initialized"]) or wifi_disconnected:
+                scan_res = self.scan_wifi(active=wifi_disconnected)
+            ts_sample = self.sample_tailscale()
             nas_up = False
+            nas_err = None
             if self.cfg["server_url"]:
                 try:
-                    nas_up = self.send_heartbeat(sample)
+                    nas_up = self.send_heartbeat(sample, ts_sample=ts_sample)
+                    if not nas_up:
+                        nas_err = self._last_heartbeat_error
                 except Exception as e:
+                    nas_err = str(e)
                     LOG.debug("Heartbeat failed: %s", e)
+            self.evaluate_connectivity(sample, ts_sample, nas_up, nas_error=nas_err, scan_result=scan_res)
             self.record_wifi_sample(sample, nas_up)
             if nas_up:
                 self.push_wifi_log()
+                self.push_connectivity_events()
             self._stop_event.wait(interval)
 
     def run_forever(self):
