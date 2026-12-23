@@ -3133,9 +3133,10 @@ def session_cards_html(sessions):
             d.append(_info_row("alert", "orange" if fkind == "warn" else "red", "失敗原因",
                                _redact_ips(s.get("failure_reason") or "—"), fkind))
         else:
-            d.append(_info_row("pulse" if outcome == "live" else "check", "green" if outcome in ("live", "success") else "grey",
-                               "連線結果", "連線中" if outcome == "live" else ("成功" if outcome == "success" else "已結束"),
-                               "ok" if outcome in ("live", "success") else "off"))
+            d.append(_info_row("pulse" if outcome == "live" else ("alert" if outcome == "pending" else "check"),
+                               "green" if outcome in ("live", "success") else ("orange" if outcome == "pending" else "grey"),
+                               "連線結果", "連線中" if outcome == "live" else ("成功" if outcome == "success" else ("待確認" if outcome == "pending" else "已結束")),
+                               "ok" if outcome in ("live", "success") else ("warn" if outcome == "pending" else "off")))
         d.append(_info_row("clock", "blue", "時間區間", "%s（%s）" % (_full_range(s), _dur_zh(s.get("duration_sec")))))
         wsz = ssid or "—"
         if rssi is not None:
