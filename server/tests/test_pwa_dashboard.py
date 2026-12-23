@@ -160,6 +160,52 @@ class PwaDashboardTest(unittest.TestCase):
         self.assertEqual(self.req("GET", "/api/manage/list")[0], 404)
         self.assertEqual(self.req("POST", "/api/manage/do", {"action": "delete"})[0], 404)
 
+    def _pills(self, html):
+        import re
+        out = {}
+        for label, txt in re.findall(r"<span class='k'>(Pi|Tailscale|NAS)</span><span class='st'><i></i>([^<]*)</span>", html):
+            out[label] = txt
+        return out
+
+    def _history(self):
+        now = time.time()
+        self.srv.control.ingest_connectivity_events([
+            {"id": "h-1", "seq": 1, "ts_epoch": now - 600, "tier": "basic", "step": "nas_connected", "ssid": "OldWifi", "rssi_dbm": -55},
+        ])
+
+    def test_status_strip_daemon_disconnected_is_offline_everywhere(self):
+        self._history()
+        c = self.srv.control
+        c.update_heartbeat({"daemon_version": "t", "current_ssid": "OldWifi", "signal_dbm": -55,
+                            "tailscale_online": True, "tailscale_hostname": "teslausb-test"})
+        with c._lock:   # make the last heartbeat older than the online TTL -> daemon disconnected, stale tailscale_online=True
+            cur = c._kv_get("daemon_presence")
+            cur["last_seen"] = time.time() - 3600
+            c._kv_set("daemon_presence", cur)
+            c._conn.commit()
+        self.assertFalse(c.get_daemon_status()["connected"])
+        self.assertTrue(c.get_daemon_status()["tailscale_online"])
+        for path in ("/", "/fragment/overview"):
+            html = self.req("GET", path)[2].decode()
+            self.assertEqual(self._pills(html), {"Pi": "離線", "Tailscale": "離線", "NAS": "未連線"}, path)
+            strip = html.split("<div class='strip'>", 1)[1].split("<div id='livepanel'>", 1)[0]
+            self.assertNotIn("OldWifi", strip, path)
+            self.assertNotIn("teslausb-test", strip, path)
+        diag = self.req("GET", "/diagnostics")[2].decode()
+        self.assertIn("<div class='k'>Tailscale</div><div class='v'>離線</div>", diag)
+
+    def test_status_strip_daemon_connected(self):
+        c = self.srv.control
+        c.update_heartbeat({"daemon_version": "t", "current_ssid": "LiveWifi", "tailscale_online": True})
+        self.assertTrue(c.get_daemon_status()["connected"])
+        html = self.req("GET", "/")[2].decode()
+        self.assertEqual(self._pills(html), {"Pi": "線上", "Tailscale": "線上", "NAS": "已連線"})
+        self.assertIn("LiveWifi", html)
+        # connected daemon reporting Tailscale offline -> Tailscale pill offline, Pi/NAS still live
+        c.update_heartbeat({"tailscale_online": False})
+        html = self.req("GET", "/")[2].decode()
+        self.assertEqual(self._pills(html), {"Pi": "線上", "Tailscale": "離線", "NAS": "已連線"})
+
 
 if __name__ == "__main__":
     unittest.main()

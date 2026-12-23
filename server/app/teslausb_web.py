@@ -2227,29 +2227,37 @@ def _tri_txt(v, on="在線", off="離線"):
     return on if v is True else (off if v is False else "未知")
 
 
+def daemon_live(ctrl):
+    """Live status derived ONLY from the long-running teslausb-daemon connection to this NAS server.
+    Returns (daemon_connected, tailscale_live) as True/False, or (None, None) when there is no control store."""
+    if ctrl is None:
+        return None, None
+    ds = ctrl.get_daemon_status()
+    if not isinstance(ds, dict):
+        return None, None
+    dc = bool(ds.get("connected"))
+    if not dc:
+        return False, False          # never trust a stale tailscale_online from an old heartbeat
+    t = ds.get("tailscale_online")
+    return True, (True if t is None else bool(t))   # daemon reached the NAS over Tailscale
+
+
 def status_strip(data, ctrl):
-    ds = ctrl.get_daemon_status() if ctrl is not None else {}
+    ds = (ctrl.get_daemon_status() if ctrl is not None else None) or {}
     paused = bool(ctrl.get_pause().get("paused")) if ctrl is not None else False
-    pi = ds.get("connected") if ctrl is not None else None
-    if pi is None:
-        pi = data["online"]
-    ts = data["online"]
-    summ = ctrl.get_connectivity_summary() if ctrl is not None else {}
-    ms = (summ or {}).get("milestones") or {}
-    le = (summ or {}).get("last_error")
-    nas_t = (ms.get("nas_connected") or {}).get("ts_epoch")
-    err_t = (le or {}).get("ts_epoch")
-    if err_t and (le.get("failed_step") in ("nas_connected", "nas")) and (not nas_t or err_t > nas_t):
-        nas = False
-    elif nas_t or data["sessions"]:
-        nas = True
-    else:
+    dc, ts = daemon_live(ctrl)
+    if ctrl is None or dc is None:
+        pi = ts = data["online"]
         nas = None
-    pi_x = ("回報 %s" % ago(ds["last_seen"])) if ds.get("last_seen") else ""
+    else:
+        pi = dc
+        nas = dc                     # the daemon's live connection to the NAS IS the Pi -> NAS link
+    live = dc is True
+    last = ds.get("last_seen")
+    pi_x = ("回報 %s" % ago(last)) if last else ""
     meta = data.get("ts_meta") or {}
-    ts_x = meta.get("hostname") or ""
-    ssid = ds.get("current_ssid")
-    nas_x = ssid if ssid else ""
+    ts_x = (meta.get("hostname") or ds.get("tailscale_hostname") or "") if (live or ctrl is None) else ""
+    nas_x = (ds.get("current_ssid") or "") if live else ""
     cells = []
     for label, val, extra, href in (("Pi", pi, pi_x, "/diagnostics"), ("Tailscale", ts, ts_x, "/diagnostics"),
                                     ("NAS", nas, nas_x, "/diagnostics")):
@@ -2454,9 +2462,10 @@ def diagnostics_html(data, ctrl, level="basic"):
         h.append("<div class='banner-bad'><b>上次斷線步驟：%s</b><div class='muted'>%s</div></div>" % (esc(fstep), esc(" · ".join(parts))))
 
     meta = data.get("ts_meta") or {}
-    on = data["online"]
+    dc, ts_live = daemon_live(ctrl)
+    on = data["online"] if dc is None else ts_live
     rows = [
-        ("Pi daemon", _tri_txt(ds.get("connected")) if ctrl is not None else "-"),
+        ("Pi daemon", _tri_txt(dc, "線上", "離線") if dc is not None else "-"),
         ("Tailscale", _tri_txt(on)),
         ("Wi-Fi", ds.get("current_ssid") or "-"),
         ("訊號", ("%s dBm" % ds["signal_dbm"]) if ds.get("signal_dbm") is not None else "-"),
