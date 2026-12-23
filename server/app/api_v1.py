@@ -508,6 +508,28 @@ def handle_api_v1(handler, method, raw_path, qs):
     if method == "GET" and sub == "control/state":
         handler._json(200, ctrl.summary())
         return True
+    if sub == "control/sentry":
+        if method == "GET":
+            handler._json(200, ctrl.sentry_state())
+            return True
+        if method in ("POST", "PUT"):
+            body, err = _read_json_body(handler, 8192)
+            if err:
+                handler._json(400, dict(error=err))
+                return True
+            try:
+                st = ctrl.set_sentry_settings(
+                    sentry_on_transfer=body.get("sentry_on_transfer"),
+                    sentry_min_battery_pct=body.get("sentry_min_battery_pct"),
+                    updated_by=body.get("updated_by") or "api",
+                )
+            except ValueError as e:
+                handler._json(400, dict(error=str(e)))
+                return True
+            handler._json(200, dict(ok=True, sentry=st))
+            return True
+        handler._json(405, dict(error="method not allowed"))
+        return True
     if method == "POST" and sub == "control/pause":
         body, err = _read_json_body(handler, 8192)
         if err:

@@ -1794,6 +1794,8 @@ class H(BaseHTTPRequestHandler):
             API1.handle_api_v1(self, "GET", path, q); return
         if path == "/web/control/state":
             self._json(200, self.server.control.summary()); return
+        if path == "/web/control/sentry":
+            self._json(200, self.server.control.sentry_state()); return
         try: days = max(1, min(90, int(q.get("days", 14))))
         except ValueError: days = 14
         try: n = max(1, min(500, int(q.get("n", 20))))
@@ -1958,6 +1960,16 @@ class H(BaseHTTPRequestHandler):
                 resume_now=bool(body.get("resume_now", False)),
             )
             self._json(200, dict(ok=True, pause=st, queued_command=cmd)); return
+        if path == "/web/control/sentry":
+            try:
+                st = ctrl.set_sentry_settings(
+                    sentry_on_transfer=body.get("sentry_on_transfer"),
+                    sentry_min_battery_pct=body.get("sentry_min_battery_pct"),
+                    updated_by="web-ui",
+                )
+            except ValueError as e:
+                self._json(400, dict(error=str(e))); return
+            self._json(200, dict(ok=True, sentry=st)); return
         if path == "/web/control/exclude/remove":
             try:
                 ok = ctrl.remove_exclude(body.get("category"), body.get("event_id"))
@@ -2533,6 +2545,100 @@ def diagnostics_page(data, ctrl, level="basic"):
     return UI.decorate(doc, "diag", "診斷", HELP_DIAG)
 
 
+def _sentry_sync_badge(st):
+    pi = st.get("pi") or {}
+    if pi.get("in_sync"):
+        return "<span class='pill ok' id='sentry-sync'>已同步到 Pi</span>"
+    if pi.get("reported"):
+        return "<span class='pill warn' id='sentry-sync'>待 Pi 同步</span>"
+    return "<span class='pill' id='sentry-sync'>Pi 尚未回報</span>"
+
+
+def sentry_settings_html(ctrl):
+    if ctrl is None:
+        return ""
+    st = ctrl.sentry_state()
+    on = bool(st.get("sentry_on_transfer"))
+    pct = int(st.get("sentry_min_battery_pct", 20))
+    pi = st.get("pi") or {}
+    presets = "".join(
+        "<button type='button' class='preset%s' data-pct='%d' onclick='sentryPreset(%d)'>%s</button>" % (
+            " on" if pct == v else "", v, v, "不限制" if v == 0 else "%d%%" % v)
+        for v in (0, 15, 20, 30))
+    extra = []
+    if pi.get("last_battery_pct") is not None:
+        extra.append("上次讀到的電量 %s%%" % esc(pi.get("last_battery_pct")))
+    if st.get("updated_at"):
+        extra.append("更新於 %s" % esc(fmt_short(st.get("updated_at"))))
+    return (
+        "<div class='sect'><h2>傳輸與哨兵模式</h2>%s</div>"
+        "<div class='setlist' id='sentry-card' data-on='%d' data-pct='%d'>"
+        "<div class='setrow'><div class='lbl'>傳輸時開啟哨兵<small>上傳期間讓車輛保持喚醒並錄影</small></div>"
+        "<label class='sw'><input type='checkbox' id='sentry-on' %s onchange='sentryToggle()' aria-label='傳輸時開啟哨兵'><span></span></label></div>"
+        "<div class='setrow sentry-batt%s' id='sentry-batt-row'><div class='lbl'>電量低於此值不開哨兵<small>0%% 表示不限制</small></div>"
+        "<div class='pctbox'><input type='number' id='sentry-pct' min='0' max='100' step='1' inputmode='numeric' value='%d' oninput='sentryPctInput()' aria-label='電量門檻'><span>%%</span></div></div>"
+        "<div class='setrow sentry-batt%s'><div class='presets'>%s</div>"
+        "<button type='button' class='btn primary' id='sentry-save' onclick='sentrySave()'>儲存</button></div>"
+        "</div><div class='ctrl-msg' id='sentry-msg'>%s</div>"
+    ) % (
+        _sentry_sync_badge(st), 1 if on else 0, pct, "checked" if on else "",
+        "" if on else " dim", pct, "" if on else " dim", presets, esc(" · ".join(extra)),
+    )
+
+
+SENTRY_CSS = """
+.sw{position:relative;display:inline-block;width:51px;height:31px;flex:none}
+.sw input{opacity:0;width:0;height:0;position:absolute}
+.sw span{position:absolute;inset:0;border-radius:999px;background:var(--panel2);border:1px solid var(--line);transition:background .2s;cursor:pointer}
+.sw span:before{content:'';position:absolute;width:27px;height:27px;left:1px;top:1px;border-radius:50%;background:#fff;box-shadow:0 2px 5px rgba(0,0,0,.18);transition:transform .2s}
+.sw input:checked+span{background:#34C759;border-color:#34C759}
+.sw input:checked+span:before{transform:translateX(20px)}
+.sentry-batt.dim{opacity:.45}
+.pctbox{display:flex;align-items:center;gap:4px;color:var(--mut)}
+.pctbox input{width:72px;min-height:36px;border-radius:10px;border:1px solid var(--line);background:var(--panel2);color:var(--txt);font-size:16px;text-align:center;font-variant-numeric:tabular-nums}
+.presets{display:flex;gap:6px;flex-wrap:wrap}
+.preset{appearance:none;border:1px solid var(--line);background:var(--panel2);color:var(--txt);border-radius:999px;padding:6px 12px;font-size:13px;font-weight:600;cursor:pointer}
+.preset.on{background:var(--accent2);border-color:var(--accent2);color:#fff}
+"""
+
+SENTRY_JS = """
+function sentryDim(){
+  var on=document.getElementById('sentry-on'); if(!on) return;
+  document.querySelectorAll('.sentry-batt').forEach(function(r){ r.classList.toggle('dim', !on.checked); });
+  var pct=document.getElementById('sentry-pct'); if(pct) pct.disabled=!on.checked;
+  document.querySelectorAll('.preset').forEach(function(b){ b.disabled=!on.checked; });
+}
+function sentryToggle(){ sentryDim(); var m=document.getElementById('sentry-msg'); if(m) m.textContent='尚未儲存'; }
+function sentryPctInput(){
+  var v=parseInt(document.getElementById('sentry-pct').value,10);
+  document.querySelectorAll('.preset').forEach(function(b){ b.classList.toggle('on', parseInt(b.getAttribute('data-pct'),10)===v); });
+  var m=document.getElementById('sentry-msg'); if(m) m.textContent='尚未儲存';
+}
+function sentryPreset(v){ var p=document.getElementById('sentry-pct'); p.value=v; sentryPctInput(); }
+function sentrySave(){
+  var m=document.getElementById('sentry-msg');
+  var on=document.getElementById('sentry-on').checked;
+  var raw=document.getElementById('sentry-pct').value;
+  var pct=parseInt(raw,10);
+  if(raw===''||isNaN(pct)||pct<0||pct>100||String(pct)!==String(raw).trim()){ if(m) m.textContent='電量門檻請輸入 0–100 的整數'; return; }
+  if(m) m.textContent='儲存中…';
+  fetch('/web/control/sentry',{method:'POST',headers:{'Content-Type':'application/json','X-TeslaUSB-UI':'1'},
+    body:JSON.stringify({sentry_on_transfer:on, sentry_min_battery_pct:pct})})
+   .then(function(r){ return r.json().then(function(d){ return {ok:r.ok,d:d}; }); })
+   .then(function(res){
+     if(!res.ok){ if(m) m.textContent='儲存失敗：'+(res.d.error||'unknown'); return; }
+     var pi=(res.d.sentry&&res.d.sentry.pi)||{};
+     var b=document.getElementById('sentry-sync');
+     if(b){ b.className='pill '+(pi.in_sync?'ok':'warn'); b.textContent=pi.in_sync?'已同步到 Pi':'待 Pi 同步'; }
+     var v=parseInt(document.getElementById('sentry-pct').value,10);
+     document.querySelectorAll('.preset').forEach(function(x){ x.classList.toggle('on', parseInt(x.getAttribute('data-pct'),10)===v); });
+     if(m) m.textContent=pi.in_sync?'已儲存，已同步到 Pi':(pi.connected?'已儲存，Pi 連線中，稍後自動同步':'已儲存，Pi 下次連線時自動同步');
+   }).catch(function(e){ if(m) m.textContent='連線錯誤：'+e; });
+}
+document.addEventListener('DOMContentLoaded', sentryDim);
+"""
+
+
 def upload_control_html(ctrl):
     if ctrl is None:
         return ""
@@ -2577,9 +2683,9 @@ def settings_page(local, ctrl):
     storage = storage.replace("<h2>儲存空間 <small>目前佔用容量</small></h2>", "<div class='sect'><h2>儲存空間</h2><a href='/manage/storage'>明細 ›</a></div>")
     doc = ("<!doctype html><html lang='zh-Hant'><head><meta charset='utf-8'>"
            "<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'><meta name='color-scheme' content='dark'>"
-           "<title>設定 · TeslaUSB</title><style>%s</style></head><body><main><header class='top'></header>%s%s%s"
+           "<title>設定 · TeslaUSB</title><style>%s</style></head><body><main><header class='top'></header>%s%s%s%s"
            "</main><script>%s</script></body></html>") % (
-        CSS + MG.STORAGE_CSS + CONTROL_CSS + PAGE_CSS, upload_control_html(ctrl), chime, storage, JS + CONTROL_JS)
+        CSS + MG.STORAGE_CSS + CONTROL_CSS + PAGE_CSS + SENTRY_CSS, upload_control_html(ctrl), sentry_settings_html(ctrl), chime, storage, JS + CONTROL_JS + SENTRY_JS)
     return UI.decorate(doc, "settings", "設定", HELP_SETTINGS)
 
 

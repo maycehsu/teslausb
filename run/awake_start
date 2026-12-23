@@ -1,5 +1,188 @@
 #!/bin/bash -eu
 
+
+# ---- Dashboard "transfer sentry" settings (synced by teslausb-daemon to /mutable) ----
+SENTRY_CONF_FILE="${TESLAUSB_SENTRY_CONF:-/mutable/teslausb-sentry.conf}"
+BATTERY_STATE_FILE="${TESLAUSB_BATTERY_STATE:-/mutable/teslausb-battery.state}"
+SENTRY_ENABLED_FLAG="${TESLAUSB_SENTRY_FLAG:-/tmp/teslausb_sentry_enabled_by_transfer}"
+TESLA_CONTROL_BIN="${TESLA_CONTROL_BIN:-/root/bin/tesla-control}"
+BLE_KEY_FILE="${TESLA_BLE_KEY_FILE:-/root/.ble/key_private.pem}"
+
+# Reads KEY=VALUE without sourcing (never executes file content). Sets
+# DASH_SENTRY_ON (0/1) and DASH_SENTRY_MIN (0-100). Returns 1 when absent/invalid.
+function read_dashboard_sentry_settings {
+  DASH_SENTRY_ON=""
+  DASH_SENTRY_MIN=""
+  if [ ! -r "$SENTRY_CONF_FILE" ]
+  then
+    return 1
+  fi
+  local key val
+  while IFS='=' read -r key val || [ -n "$key" ]
+  do
+    key="${key//[[:space:]]/}"
+    val="${val//[[:space:]]/}"
+    val="${val%\'}"; val="${val#\'}"
+    val="${val%\"}"; val="${val#\"}"
+    case "$key" in
+      SENTRY_ON_TRANSFER)
+        case "$val" in
+          0|false|off) DASH_SENTRY_ON=0 ;;
+          1|true|on) DASH_SENTRY_ON=1 ;;
+        esac
+        ;;
+      SENTRY_MIN_BATTERY_PCT)
+        if [[ "$val" =~ ^[0-9]{1,3}$ ]] && [ "$val" -le 100 ]
+        then
+          DASH_SENTRY_MIN=$((10#$val))
+        fi
+        ;;
+    esac
+    key=""
+  done < "$SENTRY_CONF_FILE"
+  if [ -z "$DASH_SENTRY_ON" ]
+  then
+    log "Dashboard sentry settings in $SENTRY_CONF_FILE are invalid; using SENTRY_CASE."
+    return 1
+  fi
+  if [ -z "$DASH_SENTRY_MIN" ]
+  then
+    DASH_SENTRY_MIN=20
+  fi
+  return 0
+}
+
+function record_battery_state {
+  # $1 battery pct or empty, $2 decision
+  local tmp="${BATTERY_STATE_FILE}.tmp.$$"
+  local prev_pct="" prev_at=""
+  if [ -r "$BATTERY_STATE_FILE" ]
+  then
+    prev_pct=$(sed -n 's/^LAST_BATTERY_PCT=\([0-9][0-9]*\)$/\1/p' "$BATTERY_STATE_FILE" | head -n 1)
+    prev_at=$(sed -n 's/^LAST_BATTERY_AT=\([0-9][0-9]*\)$/\1/p' "$BATTERY_STATE_FILE" | head -n 1)
+  fi
+  {
+    if [ -n "$1" ]
+    then
+      echo "LAST_BATTERY_PCT=$1"
+      echo "LAST_BATTERY_AT=$(date +%s)"
+    elif [ -n "$prev_pct" ]
+    then
+      echo "LAST_BATTERY_PCT=$prev_pct"
+      echo "LAST_BATTERY_AT=${prev_at:-0}"
+    fi
+    echo "LAST_SENTRY_DECISION=$2"
+    echo "LAST_SENTRY_DECISION_AT=$(date +%s)"
+  } > "$tmp" 2>/dev/null && mv -f "$tmp" "$BATTERY_STATE_FILE" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
+}
+
+# Prints integer battery percentage from tesla-control "state charge" JSON. Returns 1 if not found.
+function parse_battery_pct {
+  local pct=""
+  if command -v jq > /dev/null 2>&1
+  then
+    pct=$(jq -r '[.. | objects | (.batteryLevel? // .battery_level?) | select(type == "number")] | first // empty' 2>/dev/null <<< "$1" || true)
+  fi
+  if [ -z "$pct" ]
+  then
+    pct=$(grep -oE '"(batteryLevel|battery_level)"[[:space:]]*:[[:space:]]*[0-9]+([.][0-9]+)?' <<< "$1" | head -n 1 | grep -oE '[0-9]+([.][0-9]+)?$' || true)
+  fi
+  if [[ "$pct" =~ ^[0-9]+([.][0-9]+)?$ ]]
+  then
+    pct="${pct%%.*}"
+    if [ "$pct" -le 100 ]
+    then
+      echo "$pct"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+# Queries the car battery over BLE. Sets BATTERY_PCT on success.
+function query_battery_pct {
+  BATTERY_PCT=""
+  if [ -z "${TESLA_BLE_VIN:+x}" ]
+  then
+    log "Battery check: Tesla BLE is not configured; cannot read battery level."
+    return 1
+  fi
+  local out="" rc=0
+  if command -v timeout > /dev/null 2>&1
+  then
+    out=$(timeout 60 "$TESLA_CONTROL_BIN" -ble -key-file "$BLE_KEY_FILE" -vin "${TESLA_BLE_VIN^^}" state charge 2>&1) || rc=$?
+  else
+    out=$("$TESLA_CONTROL_BIN" -ble -key-file "$BLE_KEY_FILE" -vin "${TESLA_BLE_VIN^^}" state charge 2>&1) || rc=$?
+  fi
+  if [ "$rc" -ne 0 ]
+  then
+    log "Battery check: tesla-control state charge failed (rc=$rc): $(tr '\\n' ' ' <<< "$out" | cut -c1-200)"
+    return 1
+  fi
+  if ! BATTERY_PCT=$(parse_battery_pct "$out")
+  then
+    BATTERY_PCT=""
+    log "Battery check: battery level not found in tesla-control output."
+    return 1
+  fi
+  return 0
+}
+
+# Decides whether Sentry Mode is enabled for this transfer.
+# Sets ENABLE_SENTRY=1/0 and SENTRY_MANAGED=1 when Dashboard settings are present.
+function decide_sentry_for_transfer {
+  ENABLE_SENTRY=0
+  SENTRY_MANAGED=0
+  local decision=""
+  rm -f "$SENTRY_ENABLED_FLAG"
+  if [ "${SENTRY_CASE:-}" = "3" ]
+  then
+    return 0
+  fi
+  if read_dashboard_sentry_settings
+  then
+    SENTRY_MANAGED=1
+    if [ "$DASH_SENTRY_ON" = "0" ]
+    then
+      log "Sentry Mode during transfer is disabled by Dashboard setting (傳輸時開啟哨兵 = 關)."
+      decision="disabled_by_setting"
+    elif [ "$DASH_SENTRY_MIN" -gt 0 ]
+    then
+      if query_battery_pct
+      then
+        if [ "$BATTERY_PCT" -lt "$DASH_SENTRY_MIN" ]
+        then
+          log "Battery ${BATTERY_PCT}% < ${DASH_SENTRY_MIN}%, skipping Sentry Mode during transfer."
+          decision="skipped_low_battery"
+        else
+          log "Battery ${BATTERY_PCT}% >= ${DASH_SENTRY_MIN}%, enabling Sentry Mode during transfer."
+          ENABLE_SENTRY=1
+          decision="enabled"
+        fi
+        record_battery_state "$BATTERY_PCT" "$decision"
+        return 0
+      fi
+      # Conservative: the user asked to protect the battery, so do not enable Sentry when the level is unknown.
+      log "Battery level unavailable; battery floor ${DASH_SENTRY_MIN}% is set, skipping Sentry Mode during transfer."
+      decision="skipped_battery_unknown"
+    else
+      log "Enabling Sentry Mode during transfer (Dashboard setting, no battery floor)."
+      ENABLE_SENTRY=1
+      decision="enabled"
+    fi
+    record_battery_state "" "$decision"
+    return 0
+  fi
+  if [ "${SENTRY_CASE:-}" = "2" ]
+  then
+    ENABLE_SENTRY=1
+  elif [ "${SENTRY_CASE:-}" = "1" ]
+  then
+    log "Skip sending command to enable Sentry Mode."
+  fi
+  return 0
+}
+
 if [[ ( -z "${TESLAFI_API_TOKEN:+x}" ) && ( -z "${TESSIE_API_TOKEN:+x}" ) && ( -z "${TESLA_BLE_VIN:+x}" ) && ( -z "${KEEP_AWAKE_WEBHOOK_URL:+x}" ) ]]
 then
   log "Not configured to keep car awake."
@@ -42,7 +225,7 @@ else
       if [[ -n "${TESLA_BLE_VIN:+x}" ]]
       # use Tesla BLE API to nudge the car
       then
-        if ! BLE_response=$(/root/bin/tesla-control -ble -key-file /root/.ble/key_private.pem -vin "${TESLA_BLE_VIN^^}" charge-port-close 2>&1)
+        if ! BLE_response=$("$TESLA_CONTROL_BIN" -ble -key-file "$BLE_KEY_FILE" -vin "${TESLA_BLE_VIN^^}" charge-port-close 2>&1)
         then
           # check false-negative BLE responses
           if [[ ( "$BLE_response" != *"already closed"* ) && ( "$BLE_response" != *"cable connected"* ) ]]
@@ -88,12 +271,13 @@ else
     done
   }
 
+  decide_sentry_for_transfer
+
   case "${SENTRY_CASE}" in
-    1)
-      # Sentry Mode should already be enabled
-      log "Skip sending command to enable Sentry Mode."
-      ;;
-    2)
+    1 | 2)
+      if [ "$ENABLE_SENTRY" = "1" ]
+      then
+      touch "$SENTRY_ENABLED_FLAG"
       if [[ ( -n "${TESLAFI_API_TOKEN:+x}" ) ]]
       # Use TeslaFi API to enable Sentry Mode
       then
@@ -174,7 +358,7 @@ else
       elif [[ -n "${TESLA_BLE_VIN:+x}" ]]
       # Use Tesla BLE API to enable Sentry Mode
       then
-        if /root/bin/tesla-control -ble -key-file /root/.ble/key_private.pem -vin "${TESLA_BLE_VIN^^}" sentry-mode on
+        if "$TESLA_CONTROL_BIN" -ble -key-file "$BLE_KEY_FILE" -vin "${TESLA_BLE_VIN^^}" sentry-mode on
         then
           log "Tesla BLE: Command sent to enable Sentry Mode."
         else
@@ -199,6 +383,9 @@ else
           # Log an error
           log "Awake Webhook: Failed to send command \"start\". Check if your KEEP_AWAKE_WEBHOOK_URL is set correctly. If it is, check the service receiving webhooks for logs."
         fi
+      fi
+      else
+        : # Sentry Mode not enabled for this transfer (see log above)
       fi
       ;;
     3)

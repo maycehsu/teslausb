@@ -26,6 +26,7 @@ VALID_COMMAND_TYPES = (
 VALID_CATEGORIES = ("SentryClips", "SavedClips", "RecentClips")
 EVENT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
 DAEMON_ONLINE_TTL = 45.0
+DEFAULT_SENTRY_SETTINGS = dict(sentry_on_transfer=True, sentry_min_battery_pct=20, updated_at=None, updated_by="system")
 CONN_EVENTS_MAX = 2000
 VALID_CONN_TIERS = ("basic", "advanced")
 BASIC_CONN_STEPS = ("ssid_scan", "ssid_connected", "tailscale_connected", "nas_connected", "error")
@@ -196,6 +197,70 @@ class ControlStore:
             self._bump()
         return st, queued_cmd
 
+    # ---- Transfer sentry settings ----
+    def get_sentry_settings(self):
+        with self._lock:
+            st = self._kv_get("sentry_settings")
+            if not isinstance(st, dict):
+                st = dict(DEFAULT_SENTRY_SETTINGS)
+            out = dict(DEFAULT_SENTRY_SETTINGS)
+            if isinstance(st.get("sentry_on_transfer"), bool):
+                out["sentry_on_transfer"] = st["sentry_on_transfer"]
+            pct = st.get("sentry_min_battery_pct")
+            if isinstance(pct, int) and not isinstance(pct, bool) and 0 <= pct <= 100:
+                out["sentry_min_battery_pct"] = pct
+            out["updated_at"] = st.get("updated_at")
+            out["updated_by"] = st.get("updated_by") or "system"
+            return out
+
+    def set_sentry_settings(self, sentry_on_transfer=None, sentry_min_battery_pct=None, updated_by="api"):
+        """Update transfer-sentry settings. Omitted (None) fields keep their current value."""
+        if sentry_on_transfer is None and sentry_min_battery_pct is None:
+            raise ValueError("sentry_on_transfer or sentry_min_battery_pct required")
+        if sentry_on_transfer is not None and not isinstance(sentry_on_transfer, bool):
+            raise ValueError("sentry_on_transfer must be a boolean")
+        if sentry_min_battery_pct is not None:
+            v = sentry_min_battery_pct
+            if isinstance(v, float) and v.is_integer():
+                v = int(v)
+            if isinstance(v, bool) or not isinstance(v, int):
+                raise ValueError("sentry_min_battery_pct must be an integer 0-100")
+            if not 0 <= v <= 100:
+                raise ValueError("sentry_min_battery_pct must be between 0 and 100")
+            sentry_min_battery_pct = v
+        with self._lock:
+            cur = self.get_sentry_settings()
+            st = dict(
+                sentry_on_transfer=cur["sentry_on_transfer"] if sentry_on_transfer is None else sentry_on_transfer,
+                sentry_min_battery_pct=cur["sentry_min_battery_pct"] if sentry_min_battery_pct is None else sentry_min_battery_pct,
+                updated_at=time.time(),
+                updated_by=str(updated_by or "api")[:64],
+            )
+            self._kv_set("sentry_settings", st)
+            self._conn.commit()
+            self._bump()
+        return self.sentry_state()
+
+    def sentry_state(self):
+        """Settings plus what the Pi daemon last reported it has applied."""
+        st = self.get_sentry_settings()
+        d = self.get_daemon_status()
+        synced_on = d.get("synced_sentry_on_transfer")
+        synced_pct = d.get("synced_sentry_min_battery_pct")
+        reported = isinstance(synced_on, bool) and isinstance(synced_pct, int)
+        st["pi"] = dict(
+            reported=reported,
+            synced_sentry_on_transfer=synced_on if isinstance(synced_on, bool) else None,
+            synced_sentry_min_battery_pct=synced_pct if isinstance(synced_pct, int) and not isinstance(synced_pct, bool) else None,
+            in_sync=bool(reported and synced_on == st["sentry_on_transfer"] and synced_pct == st["sentry_min_battery_pct"]),
+            connected=bool(d.get("connected")),
+            last_seen=d.get("last_seen"),
+            last_battery_pct=d.get("last_battery_pct"),
+            last_battery_at=d.get("last_battery_at"),
+            last_sentry_decision=d.get("last_sentry_decision"),
+        )
+        return st
+
     # ---- Daemon presence ----
     def update_heartbeat(self, data):
         now = time.time()
@@ -206,6 +271,8 @@ class ControlStore:
                 "daemon_version", "current_ssid", "signal_dbm", "freq", "rate",
                 "upload_state", "synced_pause_state",
                 "tailscale_online", "tailscale_state", "tailscale_ip", "tailscale_hostname", "tailscale_derp",
+                "synced_sentry_on_transfer", "synced_sentry_min_battery_pct",
+                "last_battery_pct", "last_battery_at", "last_sentry_decision",
             ):
                 if k in data and data[k] is not None:
                     cur[k] = data[k]
@@ -239,6 +306,11 @@ class ControlStore:
                 tailscale_ip=cur.get("tailscale_ip"),
                 tailscale_hostname=cur.get("tailscale_hostname"),
                 tailscale_derp=cur.get("tailscale_derp"),
+                synced_sentry_on_transfer=cur.get("synced_sentry_on_transfer"),
+                synced_sentry_min_battery_pct=cur.get("synced_sentry_min_battery_pct"),
+                last_battery_pct=cur.get("last_battery_pct"),
+                last_battery_at=cur.get("last_battery_at"),
+                last_sentry_decision=cur.get("last_sentry_decision"),
             )
 
     # ---- Command queue ----
@@ -396,6 +468,7 @@ class ControlStore:
         return dict(
             version=self._version,
             upload_paused=self.get_pause(),
+            sentry_settings=self.get_sentry_settings(),
             excludes=self.list_excludes(),
             commands=commands,
         )
@@ -683,6 +756,7 @@ class ControlStore:
                 version=self._version,
                 daemon=self.get_daemon_status(),
                 upload_paused=self.get_pause(),
+                sentry=self.sentry_state(),
                 pending_commands=self.pending_command_count(),
                 exclude_count=len(self.list_excludes()),
             )

@@ -1,5 +1,27 @@
 #!/bin/bash -eu
 
+
+BLE_KEY_FILE="${TESLA_BLE_KEY_FILE:-/root/.ble/key_private.pem}"
+TESLA_CONTROL_BIN="${TESLA_CONTROL_BIN:-/root/bin/tesla-control}"
+SENTRY_CONF_FILE="${TESLAUSB_SENTRY_CONF:-/mutable/teslausb-sentry.conf}"
+SENTRY_ENABLED_FLAG="${TESLAUSB_SENTRY_FLAG:-/tmp/teslausb_sentry_enabled_by_transfer}"
+
+# When Dashboard settings are synced (/mutable/teslausb-sentry.conf present and valid),
+# only turn Sentry Mode off if awake_start enabled it for this transfer.
+# Without Dashboard settings the legacy behaviour (always turn off for case 1 | 2) is kept.
+function dashboard_sentry_settings_present {
+  [ -r "$SENTRY_CONF_FILE" ] && grep -qE '^[[:space:]]*SENTRY_ON_TRANSFER[[:space:]]*=[[:space:]]*(0|1|true|false|on|off)[[:space:]]*$' "$SENTRY_CONF_FILE"
+}
+
+if [ "${SENTRY_CASE:-}" != "3" ] && dashboard_sentry_settings_present
+then
+  if [ ! -e "$SENTRY_ENABLED_FLAG" ]
+  then
+    log "Sentry Mode was not enabled by awake_start for this transfer; leaving Sentry Mode unchanged."
+    exit 0
+  fi
+  rm -f "$SENTRY_ENABLED_FLAG"
+fi
 if [[ ( -z "${TESLAFI_API_TOKEN:+x}" ) && ( -z "${TESSIE_API_TOKEN:+x}" ) && ( -z "${TESLA_BLE_VIN:+x}" ) && ( -z "${KEEP_AWAKE_WEBHOOK_URL:+x}" ) ]]
 then
   exit
@@ -88,7 +110,7 @@ case "${SENTRY_CASE}" in
     elif [[ -n "${TESLA_BLE_VIN:+x}" ]]
     then
       # Use Tesla BLE API to disable Sentry Mode
-      if /root/bin/tesla-control -ble -key-file /root/.ble/key_private.pem -vin "${TESLA_BLE_VIN^^}" sentry-mode off
+      if "$TESLA_CONTROL_BIN" -ble -key-file "$BLE_KEY_FILE" -vin "${TESLA_BLE_VIN^^}" sentry-mode off
       then
         log "Tesla BLE: Command sent to disable Sentry Mode."
       else

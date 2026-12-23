@@ -203,6 +203,13 @@ class DaemonController:
         self._last_heartbeat_error = None
         self._last_heartbeat_latency_ms = None
         self._ts_ping_timeout_flag = None
+        # Dashboard "transfer sentry" settings, written where the read-only rootfs scripts can read them
+        # (/mutable is the writable data partition; STATE_DIR defaults to /mutable/teslausb-daemon).
+        mutable_dir = os.path.dirname(os.path.abspath(self.state_dir))
+        self.sentry_conf_file = cfg.get("sentry_conf_file") or os.environ.get("SENTRY_CONF_FILE") or os.path.join(
+            mutable_dir, "teslausb-sentry.conf")
+        self.battery_state_file = cfg.get("battery_state_file") or os.environ.get("BATTERY_STATE_FILE") or os.path.join(
+            mutable_dir, "teslausb-battery.state")
         self.session_file = cfg.get("session_file") or os.path.join(
             os.path.dirname(os.path.abspath(self.state_dir)), "teslausb-daemon-session.json")
         self._session_last_write = 0.0
@@ -477,6 +484,74 @@ class DaemonController:
             pass
         return (not alive_after), pid, "killed" if not alive_after else "still alive after SIGKILL"
 
+    # ---- Transfer sentry settings (Dashboard -> /mutable/teslausb-sentry.conf) ----
+    @staticmethod
+    def _read_kv_file(path):
+        out = {}
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    out[k.strip()] = v.strip().strip("'\"")
+        except OSError:
+            return {}
+        return out
+
+    def read_sentry_conf(self):
+        """Return (on: bool|None, pct: int|None) currently stored for awake_start."""
+        kv = self._read_kv_file(self.sentry_conf_file)
+        on = kv.get("SENTRY_ON_TRANSFER")
+        pct = kv.get("SENTRY_MIN_BATTERY_PCT")
+        on_b = {"1": True, "0": False}.get(on)
+        pct_i = None
+        if pct is not None and re.match(r"^\d{1,3}$", pct) and 0 <= int(pct) <= 100:
+            pct_i = int(pct)
+        return on_b, pct_i
+
+    def apply_sentry_settings(self, st):
+        if not isinstance(st, dict):
+            return False
+        on = st.get("sentry_on_transfer")
+        pct = st.get("sentry_min_battery_pct")
+        if isinstance(pct, float) and pct.is_integer():
+            pct = int(pct)
+        if not isinstance(on, bool) or isinstance(pct, bool) or not isinstance(pct, int) or not 0 <= pct <= 100:
+            LOG.warning("Ignoring invalid sentry settings from server")
+            return False
+        cur_on, cur_pct = self.read_sentry_conf()
+        if cur_on == on and cur_pct == pct:
+            return True
+        content = (
+            "# Written by teslausb-daemon from Dashboard settings. Do not edit.\n"
+            "SENTRY_ON_TRANSFER=%d\n"
+            "SENTRY_MIN_BATTERY_PCT=%d\n"
+        ) % (1 if on else 0, pct)
+        try:
+            atomic_write_text(self.sentry_conf_file, content)
+            LOG.info("Sentry settings synced: SENTRY_ON_TRANSFER=%d SENTRY_MIN_BATTERY_PCT=%d", 1 if on else 0, pct)
+        except OSError as e:
+            LOG.warning("Cannot write %s: %s", self.sentry_conf_file, e)
+            return False
+        return True
+
+    def battery_report(self):
+        """Last battery reading / sentry decision recorded by awake_start, if any."""
+        kv = self._read_kv_file(self.battery_state_file)
+        out = {}
+        pct = kv.get("LAST_BATTERY_PCT")
+        if pct is not None and re.match(r"^\d{1,3}$", pct) and int(pct) <= 100:
+            out["last_battery_pct"] = int(pct)
+        at = kv.get("LAST_BATTERY_AT")
+        if at is not None and re.match(r"^\d{1,12}$", at):
+            out["last_battery_at"] = int(at)
+        dec = kv.get("LAST_SENTRY_DECISION")
+        if dec and re.match(r"^[a-z_]{1,40}$", dec):
+            out["last_sentry_decision"] = dec
+        return out
+
     # ---- Sync from server poll payload ----
     def sync_from_poll_payload(self, payload):
         if not isinstance(payload, dict):
@@ -491,6 +566,8 @@ class DaemonController:
                 updated_by=up.get("updated_by") or "server",
                 reason=up.get("reason") or "",
             )
+        if "sentry_settings" in payload:
+            self.apply_sentry_settings(payload.get("sentry_settings"))
         excl = payload.get("excludes")
         if isinstance(excl, list):
             keys = []
@@ -1467,6 +1544,11 @@ class DaemonController:
             "upload_state": "uploading" if self.is_upload_active() else "idle",
             "synced_pause_state": self.get_pause_state().get("paused", False),
         }
+        s_on, s_pct = self.read_sentry_conf()
+        if s_on is not None and s_pct is not None:
+            body["synced_sentry_on_transfer"] = s_on
+            body["synced_sentry_min_battery_pct"] = s_pct
+        body.update(self.battery_report())
         if ts_sample and ts_sample.get("available"):
             body["tailscale_online"] = ts_sample.get("online")
             body["tailscale_state"] = ts_sample.get("state")
