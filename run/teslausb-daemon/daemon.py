@@ -200,6 +200,7 @@ class DaemonController:
         self._boot_ts = int(time.time())
         self._last_heartbeat_error = None
         self._last_heartbeat_latency_ms = None
+        self._ts_ping_timeout_flag = None
         self._conn_tracker = {
             "initialized": False,
             "wifi_ssid": None,
@@ -870,63 +871,123 @@ class DaemonController:
         ok = (len(networks) > 0) or (err_msg is None)
         return {"ok": ok, "networks": networks, "error": err_msg}
 
+    def _tailscale_peer_host(self):
+        """Tailscale peer to probe: host of SERVER_URL (the NAS over Tailscale)."""
+        url = self.cfg.get("server_url") or ""
+        try:
+            host = urllib.parse.urlparse(url).hostname
+        except ValueError:
+            host = None
+        return host
+
+    def _tailscale_ping_peer(self, ts_bin, peer):
+        """Probe the real Tailscale data path to `peer` with `tailscale ping --c 1`.
+
+        Returns (ok, detail). Uses --timeout when the installed CLI supports it;
+        otherwise relies on the subprocess timeout.
+        """
+        if not peer:
+            return False, "no Tailscale peer configured (SERVER_URL host unknown)"
+        if self._ts_ping_timeout_flag is None:
+            try:
+                _rc, hout, herr = run_cmd("%s ping --help" % shlex.quote(ts_bin), timeout=5)
+                self._ts_ping_timeout_flag = "--timeout" in ((hout or "") + (herr or ""))
+            except Exception:
+                self._ts_ping_timeout_flag = False
+        cmd = "%s ping --c 1" % shlex.quote(ts_bin)
+        if self._ts_ping_timeout_flag:
+            cmd += " --timeout=3s"
+        cmd += " %s" % shlex.quote(peer)
+        try:
+            rc, out, err = run_cmd(cmd, timeout=6)
+        except subprocess.TimeoutExpired:
+            return False, "tailscale ping %s timed out" % peer
+        except Exception as e:
+            return False, "tailscale ping %s error: %s" % (peer, e)
+        text = "\n".join(x for x in (out, err) if x)
+        if rc == 0 and "pong" in text.lower():
+            pong = next((ln.strip() for ln in text.splitlines() if "pong" in ln.lower()), "pong")
+            return True, pong
+        reason = " ".join(ln.strip() for ln in text.splitlines() if ln.strip() and "pong" not in ln.lower())
+        if not reason:
+            reason = "no pong (rc=%d)" % rc
+        return False, "tailscale ping %s failed: %s" % (peer, reason[:200])
+
     def sample_tailscale(self):
-        """Query local tailscaled status via tailscale status --json."""
+        """Query local tailscaled status and verify real Tailscale connectivity.
+
+        Tailscale state comes only from Tailscale itself (never inferred from NAS reachability):
+        - BackendState != Running -> offline.
+        - Running and Self.Online -> online.
+        - Running but Self.Online False (control-plane heartbeat lost) -> confirm the data path
+          with `tailscale ping` to the NAS peer; pong -> online (control_online False).
+        """
         ts_bin = shutil.which("tailscale") or ("/usr/bin/tailscale" if os.path.exists("/usr/bin/tailscale") else None)
+        base = {
+            "available": True,
+            "online": False,
+            "state": None,
+            "ip": None,
+            "hostname": None,
+            "derp": None,
+            "health": [],
+            "control_online": None,
+            "peer_ping": None,
+            "error": None,
+        }
         if not ts_bin:
-            return {
-                "available": False,
-                "online": None,
-                "state": None,
-                "ip": None,
-                "hostname": None,
-                "derp": None,
-                "health": [],
-                "error": None,
-            }
+            res = dict(base)
+            res.update({"available": False, "online": None})
+            return res
+
+        def health_text(health):
+            items = [str(h) for h in health if h] if isinstance(health, list) else []
+            return ("; ".join(items))[:200]
+
         try:
             rc, out, err = run_cmd("%s status --json" % shlex.quote(ts_bin), timeout=5)
             if rc != 0 or not out:
-                return {
-                    "available": True,
-                    "online": False,
-                    "state": "Error",
-                    "ip": None,
-                    "hostname": None,
-                    "derp": None,
-                    "health": [],
-                    "error": err or ("tailscale status rc=%d" % rc),
-                }
+                res = dict(base)
+                res.update({"state": "Error", "error": err or ("tailscale status rc=%d" % rc)})
+                return res
             data = json.loads(out)
             backend_state = data.get("BackendState") or "Unknown"
             self_node = data.get("Self") or {}
-            online = (backend_state == "Running") and bool(self_node.get("Online"))
+            control_online = bool(self_node.get("Online"))
             ips = self_node.get("TailscaleIPs") or []
-            ts_ip = ips[0] if ips else None
-            hostname = self_node.get("HostName") or None
-            derp = self_node.get("Relay") or None
             health = data.get("Health") or []
-            return {
-                "available": True,
-                "online": online,
+            if not isinstance(health, list):
+                health = [str(health)]
+            res = dict(base)
+            res.update({
                 "state": backend_state,
-                "ip": ts_ip,
-                "hostname": hostname,
-                "derp": derp,
-                "health": health if isinstance(health, list) else [],
-                "error": None if online else ("Tailscale %s" % backend_state),
-            }
+                "ip": ips[0] if ips else None,
+                "hostname": self_node.get("HostName") or None,
+                "derp": self_node.get("Relay") or None,
+                "health": health,
+                "control_online": control_online,
+            })
+            htxt = health_text(health)
+            if backend_state != "Running":
+                res["online"] = False
+                res["error"] = "Tailscale %s" % backend_state + (" (%s)" % htxt if htxt else "")
+                return res
+            if control_online:
+                res["online"] = True
+                return res
+            peer = self._tailscale_peer_host()
+            ok, detail = self._tailscale_ping_peer(ts_bin, peer)
+            res["peer_ping"] = {"peer": peer, "ok": ok, "detail": detail}
+            if ok:
+                res["online"] = True
+                return res
+            res["online"] = False
+            res["error"] = detail + ("; health: %s" % htxt if htxt else "")
+            return res
         except Exception as e:
-            return {
-                "available": True,
-                "online": False,
-                "state": "Error",
-                "ip": None,
-                "hostname": None,
-                "derp": None,
-                "health": [],
-                "error": str(e),
-            }
+            res = dict(base)
+            res.update({"state": "Error", "error": str(e)})
+            return res
 
     # ---- Structured connectivity event ring buffer (offline-safe under STATE_DIR) ----
     def _read_conn_state(self):
@@ -1178,11 +1239,23 @@ class DaemonController:
                             "backend_state": ts_state,
                             "hostname": ts_sample.get("hostname"),
                             "derp": ts_derp,
+                            "control_online": ts_sample.get("control_online"),
                         },
                         ts_epoch=t,
                     ))
                     if tr["last_error_key"].startswith("tailscale_connected:"):
                         tr["last_error_key"] = ""
+                elif ts_sample.get("control_online") is False and tr.get("ts_control_online") is not False:
+                    pp = ts_sample.get("peer_ping") or {}
+                    emitted.append(self.emit_connectivity_event(
+                        "advanced",
+                        "tailscale_detail",
+                        ssid=ssid,
+                        rssi_dbm=rssi,
+                        detail="Tailscale control plane reports offline, but peer ping to %s succeeded; Tailscale data path is up" % (pp.get("peer") or "peer"),
+                        meta={"backend_state": ts_state, "control_online": False, "peer_ping": pp},
+                        ts_epoch=t,
+                    ))
                 elif ts_derp != tr["ts_derp"] or ts_state != tr["ts_state"]:
                     emitted.append(self.emit_connectivity_event(
                         "advanced",
@@ -1205,17 +1278,18 @@ class DaemonController:
                         rssi_dbm=rssi,
                         error=ts_err,
                         detail="Tailscale not connected",
-                        meta={"backend_state": ts_state},
+                        meta={"backend_state": ts_state, "control_online": ts_sample.get("control_online"), "peer_ping": ts_sample.get("peer_ping")},
                         ts_epoch=t,
                     ))
                     tr["last_error_key"] = err_key
             tr["ts_online"] = ts_online
+            tr["ts_control_online"] = ts_sample.get("control_online")
             tr["ts_state"] = ts_state
             tr["ts_derp"] = ts_derp
 
         # Step 4: NAS server connected / error
         ts_ready_for_nas = (ts_online is True) if ts_avail else wifi_connected
-        if nas_up:
+        if nas_up and ts_ready_for_nas:
             if tr["nas_up"] is not True:
                 lat = self._last_heartbeat_latency_ms
                 emitted.append(self.emit_connectivity_event(
@@ -1257,7 +1331,10 @@ class DaemonController:
                         ts_epoch=t,
                     ))
                     tr["last_nas_retry_ts"] = t
-        tr["nas_up"] = bool(nas_up)
+        # While Tailscale is not confirmed up, Step 4 is not evaluated; keep the previous
+        # NAS state so the NAS connect/disconnect is recorded once Tailscale is back.
+        if ts_ready_for_nas or not nas_up:
+            tr["nas_up"] = bool(nas_up)
         tr["initialized"] = True
         return emitted
 
