@@ -26,6 +26,7 @@ Read-only EXCEPT one narrowly scoped endpoint: POST /api/chime/apply (JSON {"nam
 folder>", "convert": bool}). It only records the selection (validated against the folder listing) in
 <TESLAUSB_MON>/chime/ and, when asked, makes an ffmpeg-converted copy there. See chime.py.
 """
+import ipaddress
 import argparse, calendar, html, json, os, queue, re, socket, subprocess, sys, threading, time, urllib.parse
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -230,6 +231,15 @@ def partial_bytes(root):
     return total
 
 
+def is_docker_gateway(src):
+    """True for a Docker bridge gateway address (172.16.0.0/12), which is what sshd in a bridge-mode container sees."""
+    try:
+        ip = ipaddress.ip_address(src)
+    except ValueError:
+        return False
+    return ip.version == 4 and ip in ipaddress.ip_network("172.16.0.0/12")
+
+
 def build(src_obj, days, ctrl=None):
     raw = src_obj.fetch()
     ls = None
@@ -245,7 +255,12 @@ def build(src_obj, days, ctrl=None):
                 lvmap[cid] = dict(inflight_bytes=(i["bytes"] if i and i.get("kind") != "T" else 0), last_progress=L["last_progress"])
     conns = parse_events(raw["events"], raw["logs"], raw.get("active"), raw.get("partial", 0),
                          raw.get("log_mtimes"), raw.get("partial_mtime"), pi_online(raw["ts_status"]), live=lvmap)
-    conns = [c for c in conns if c["src"] == PI]
+    # Source filter: only when PI_TAILSCALE_IP is set (legacy host install, where the NAS sshd sees the
+    # Pi's real address). When unset (Option B container default) count every source: the container's sshd
+    # only accepts the Pi's key, and in Docker bridge mode sshd sees the Docker gateway (e.g. 172.19.0.1)
+    # instead of the Pi's Tailscale IP, so an exact match would drop every upload and mark.
+    if PI and PI != "all":
+        conns = [c for c in conns if c["src"] == PI or is_docker_gateway(c["src"])]
     ss = R.sessions(conns, 10 * 60)
     attach_plans(ss, parse_plans(raw.get("plans")))
     for s in ss:
