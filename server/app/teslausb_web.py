@@ -2923,7 +2923,7 @@ def session_cards_html(sessions):
         tl = []
         for e in s.get("events") or []:
             step = e.get("step") or ""
-            cls = "bad" if step == "error" or step.endswith("_disconnected") else ("warn" if step in ("pi_sleep", "power_off") else "")
+            cls = "bad" if step in ("error", "rsync_fail") or step.endswith("_disconnected") else ("warn" if step in ("pi_sleep", "power_off") else "")
             det = []
             if e.get("error"):
                 det.append(str(e["error"]))
@@ -3083,6 +3083,14 @@ def _full_range(s):
     return txt + " – " + (time.strftime("%H:%M", b) if (a.tm_year, a.tm_yday) == (b.tm_year, b.tm_yday) else time.strftime("%m/%d %H:%M", b))
 
 
+_IP_UI_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?|\[[0-9a-fA-F:.]+\](?::\d+)?")
+
+
+def _redact_ips(text):
+    """Never show raw IP addresses in the connection-session UI."""
+    return _IP_UI_RE.sub("<ip>", str(text or ""))
+
+
 def session_status(s):
     """Single overall status shared by the diagnostics session cards and the overview.
 
@@ -3123,7 +3131,7 @@ def session_cards_html(sessions):
             d.append(_info_row("alert", "orange" if fkind == "warn" else "red", "失敗階段",
                                s.get("failed_stage_label") or "—", fkind))
             d.append(_info_row("alert", "orange" if fkind == "warn" else "red", "失敗原因",
-                               s.get("failure_reason") or "—", fkind))
+                               _redact_ips(s.get("failure_reason") or "—"), fkind))
         else:
             d.append(_info_row("pulse" if outcome == "live" else "check", "green" if outcome in ("live", "success") else "grey",
                                "連線結果", "連線中" if outcome == "live" else ("成功" if outcome == "success" else "已結束"),
@@ -3134,6 +3142,14 @@ def session_cards_html(sessions):
             wsz += " · %d dBm" % int(rssi)
         d.append(_info_row("wifi", "blue" if ssid else "grey", "Wi-Fi", wsz))
         d.append(_info_row("files", "green" if tstate == "files" else "grey", "傳輸", tr.get("summary") or "—"))
+        if s.get("pending_reason"):
+            d.append(_info_row("alert", "orange", "中斷原因", "尚未確認：Server 看到傳輸開始後連線中斷，等 Pi 下次連線上傳紀錄後更新", "warn"))
+        if s.get("ts_path_label"):
+            d.append(_info_row("link", "blue", "Tailscale 路徑", s["ts_path_label"]))
+        rs = (s.get("rsync") or {}).get("status")
+        if rs in ("ok", "fail"):
+            d.append(_info_row("sync", "red" if rs == "fail" else "green", "rsync (SSH)", "失敗" if rs == "fail" else "成功",
+                               "bad" if rs == "fail" else "ok"))
         if not failed and s.get("end_reason") and s.get("end_reason") not in (title, "連線中"):
             d.append(_info_row("clock", "grey", "結束方式", s.get("end_reason"), "off"))
         d.append("</div>")
@@ -3149,7 +3165,7 @@ def session_cards_html(sessions):
         tl = []
         for e in s.get("events") or []:
             step = e.get("step") or ""
-            cls = "bad" if step == "error" or step.endswith("_disconnected") else ("warn" if step in ("pi_sleep", "power_off") else "")
+            cls = "bad" if step in ("error", "rsync_fail") or step.endswith("_disconnected") else ("warn" if step in ("pi_sleep", "power_off") else "")
             det = []
             if e.get("error"):
                 det.append(str(e["error"]))
@@ -3162,10 +3178,12 @@ def session_cards_html(sessions):
                 lab += "（進階）"
             tl.append("<div class='sc-ev %s'><span class='t'>%s</span><div><div class='l'>%s</div>%s</div></div>" % (
                 cls, esc(time.strftime("%H:%M:%S", time.localtime(e["ts"] or 0))), esc(lab),
-                ("<div class='d'>%s</div>" % esc(" · ".join(det))) if det else ""))
+                ("<div class='d'>%s</div>" % esc(_redact_ips(" · ".join(det)))) if det else ""))
         d.append("<details class='dv-raw'><summary>詳細時間軸與原始紀錄（%d）</summary><div class='sc-tl'>%s</div></details>" % (
             len(tl), "".join(tl) or "<div class='muted'>無事件</div>"))
         sub = _full_range(s) + " · " + _dur_zh(s.get("duration_sec"))
+        if s.get("ts_path_label"):
+            sub += " · " + s["ts_path_label"]
         wifi_txt = ssid or "Wi-Fi"
         if ssid and rssi is not None:
             wifi_txt += " · %d dBm" % int(rssi)
@@ -3174,7 +3192,7 @@ def session_cards_html(sessions):
         if failed:
             fail_txt = "<div class='rc-line rc-fail %s'><span>%s</span></div>" % (
                 "warn" if kind == "warn" else "bad",
-                esc("%s：%s" % (s.get("failed_stage_label") or "失敗", s.get("failure_reason") or "原因未記錄")))
+                esc("%s：%s" % (s.get("failed_stage_label") or "失敗", _redact_ips(s.get("failure_reason") or "原因未記錄"))))
         cards.append(
             "<div class='scard%s' role='button' tabindex='0' data-detail='session' data-dv-title='連線詳情' data-rec='s' data-ts='%d' data-bad='%s'"
             " data-outcome='%s' data-files='%d' data-bytes='%d'>"

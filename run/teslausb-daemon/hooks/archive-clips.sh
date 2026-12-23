@@ -1,5 +1,8 @@
 #!/bin/bash
 # TeslaUSB hook: archive-clips.sh (Option B SSH_PORT + plan.sh + uploading.lock + rsync.pid tracking)
+# Records rsync (SSH) start/ok/fail (exit code + short error) into the daemon connectivity log
+# (/mutable/teslausb-daemon) so failures reach the server on the next upload. Logging never changes
+# the exit status seen by archiveloop.
 set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -38,6 +41,27 @@ RSYNC_CMD_LOG="${ARCHIVE_RSYNC_CMD_LOG:-/tmp/archive-rsync-cmd.log}"
 RSYNC_LOG="${ARCHIVE_RSYNC_LOG:-/tmp/rsynclog}"
 ERR_LOG="${ARCHIVE_ERROR_LOG:-/tmp/archive-error.log}"
 
+# Connectivity log state dir (writable /mutable partition; rootfs is read-only).
+STATE_DIR_VAL="${STATE_DIR:-}"
+if [ -z "$STATE_DIR_VAL" ] && [ -f "$ENV_FILE" ]; then
+  STATE_DIR_VAL="$(awk -F= '/^[[:space:]]*STATE_DIR=/{sub(/^[^=]*=/,""); gsub(/^["\047]|["\047]$/,""); print; exit}' "$ENV_FILE" 2>/dev/null || true)"
+fi
+STATE_DIR_VAL="${STATE_DIR_VAL:-/mutable/teslausb-daemon}"
+
+record_rsync() {
+  # record_rsync <start|ok|fail> <rc> <logfile> <duration>
+  # Prefer the daemon CLI (assigns sequence numbers under a lock); if it fails, append a JSON line
+  # to the spool file that the daemon ingests later. Never fails the caller.
+  local res="$1" rc="$2" logf="$3" dur="$4"
+  if python3 "$DAEMON_PY" --record-rsync "$res" --rsync-rc "$rc" --rsync-log "$logf" --rsync-duration "$dur" >/dev/null 2>&1; then
+    return 0
+  fi
+  mkdir -p "$STATE_DIR_VAL" 2>/dev/null || true
+  printf '{"result":"%s","rc":%s,"ts_epoch":%s,"duration_sec":%s,"log":""}\n' \
+    "$res" "${rc//[!0-9-]/}" "$(date +%s)" "${dur//[!0-9]/}" >> "$STATE_DIR_VAL/rsync_events.jsonl" 2>/dev/null || true
+  return 0
+}
+
 RSYNC_PID=""
 cleanup() {
   rm -f "$PID_FILE"
@@ -63,6 +87,9 @@ do
     "$SCRIPT_DIR/plan.sh" "$1" "$2" || true
   fi
 
+  T_START=$(date +%s)
+  record_rsync start 0 /dev/null 0 || true
+
   "$RSYNC_CMD" -avhRL --timeout=60 --remove-source-files --no-perms --omit-dir-times \
     --size-only --partial-dir="$PARTIAL_DIR" --stats --log-file="$RSYNC_CMD_LOG" \
     --ignore-missing-args --files-from="$2" "${SSH_ARGS[@]}" \
@@ -75,10 +102,13 @@ do
   RC=$?
   set -e
   rm -f "$PID_FILE"
+  DUR=$(( $(date +%s) - T_START ))
 
   if [ "$RC" -ne 0 ] && [ "$RC" -ne 24 ]; then
     cat "$RSYNC_CMD_LOG" "$RSYNC_LOG" > "$ERR_LOG" 2>/dev/null || true
+    record_rsync fail "$RC" "$ERR_LOG" "$DUR" || true
     exit 1
   fi
+  record_rsync ok "$RC" "$RSYNC_LOG" "$DUR" || true
   shift 2
 done

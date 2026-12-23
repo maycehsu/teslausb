@@ -32,6 +32,93 @@ WIFI_PUSH_CHUNK = 64 * 1024
 CONN_LOG_MAX_EVENTS = 1000
 CONN_PUSH_BATCH = 100
 CONN_RSSI_DELTA_DBM = 5
+TS_PATH_PING_INTERVAL = 60.0     # how often to probe the Tailscale path (direct vs DERP relay) to the server
+CLOCK_JUMP_SEC = 30.0            # wall-clock jump (vs monotonic) that triggers re-stamping buffered events
+RSYNC_SPOOL_NAME = "rsync_events.jsonl"
+
+_IP_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?|\[[0-9a-fA-F:.]+\](?::\d+)?|\b(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{0,4}\b")
+
+
+def redact_ips(text):
+    """Replace IP addresses (optionally with :port) by <ip> so logs/UI never show raw addresses."""
+    return _IP_RE.sub("<ip>", str(text or ""))
+
+
+def parse_tailscale_path(text):
+    """Parse the path from a 'tailscale ping' pong line.
+
+    'pong from x (ip) via DERP(hkg) in 30ms'  -> {"path": "relay", "derp": "hkg"}
+    'pong from x (ip) via 1.2.3.4:41641 ...'  -> {"path": "direct", "derp": None}
+    'pong from x (ip) via peer-relay(...)'    -> {"path": "relay", "derp": "peer-relay"}
+    Returns None when no pong/path is present.
+    """
+    for ln in str(text or "").splitlines():
+        low = ln.lower()
+        if "pong from" not in low:
+            continue
+        m = re.search(r"via DERP\(([^)]*)\)", ln, re.I)
+        if m:
+            region = re.sub(r"[^A-Za-z0-9_-]", "", m.group(1))[:16]
+            return {"path": "relay", "derp": region or None}
+        if re.search(r"via peer-relay", ln, re.I):
+            return {"path": "relay", "derp": "peer-relay"}
+        if re.search(r"via \S+", ln):
+            return {"path": "direct", "derp": None}
+    return None
+
+
+def classify_rsync_error(rc, text):
+    """Return (kind, short_reason) for a failed rsync.
+
+    kind: 'connect' when the SSH connection itself could not be established / was lost before any
+    transfer, else 'transfer'. The reason is a short Traditional-Chinese label plus the exit code.
+    """
+    t = str(text or "")
+    low = t.lower()
+    try:
+        rc = int(rc)
+    except (TypeError, ValueError):
+        rc = -1
+    table = [
+        (("connection refused",), "SSH 連線被拒絕"),
+        (("connection timed out", "operation timed out", "connect to host", "timed out"), "SSH 連線逾時"),
+        (("no route to host", "network is unreachable", "could not resolve hostname", "name or service not known"), "SSH 無法到達主機"),
+        (("host key verification failed", "remote host identification has changed"), "SSH 主機金鑰驗證失敗"),
+        (("permission denied",), "SSH 驗證失敗"),
+        (("connection closed", "connection reset", "broken pipe", "connection unexpectedly closed"), "SSH 連線中斷"),
+        (("timeout, server", "io timeout", "timeout in data send"), "rsync 傳輸逾時"),
+    ]
+    for keys, label in table:
+        if any(k in low for k in keys):
+            kind = "connect" if label.startswith("SSH") else "transfer"
+            return kind, "%s (exit %d)" % (label, rc)
+    if rc == 255:
+        return "connect", "SSH 連線失敗 (exit 255)"
+    if rc == 30:
+        return "transfer", "rsync 傳輸逾時 (exit 30)"
+    if rc == 35:
+        return "connect", "SSH 連線逾時 (exit 35)"
+    if rc in (10, 12):
+        return "transfer", "rsync 傳輸中斷 (exit %d)" % rc
+    return "transfer", "rsync 失敗 (exit %d)" % rc
+
+
+def rsync_error_snippet(text, limit=200):
+    """Concise stderr snippet: the most relevant ssh/rsync error lines, IPs redacted."""
+    lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
+    keys = ("ssh:", "connection", "timed out", "refused", "no route", "unreachable", "host key",
+            "permission denied", "rsync error", "rsync:", "broken pipe", "closed", "resolve")
+    pick = [ln for ln in lines if any(k in ln.lower() for k in keys)]
+    if not pick:
+        pick = lines[-2:]
+    out = []
+    for ln in pick:
+        ln = redact_ips(ln)
+        if ln not in out:
+            out.append(ln)
+        if len(out) >= 3:
+            break
+    return " · ".join(out)[:limit]
 
 LOG = logging.getLogger("teslausb-daemon")
 
@@ -169,6 +256,31 @@ def run_cmd(cmd_str, extra_args=None, timeout=60):
     return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
 
 
+class _FileLock(object):
+    """Cross-process exclusive lock (daemon service vs archive-clips.sh hook invocations)."""
+
+    def __init__(self, path, parent):
+        self.path, self.parent, self.fd = path, parent, None
+
+    def __enter__(self):
+        try:
+            os.makedirs(self.parent, exist_ok=True)
+            self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
+            fcntl.flock(self.fd, fcntl.LOCK_EX)
+        except OSError:
+            self.fd = None
+        return self
+
+    def __exit__(self, *a):
+        if self.fd is not None:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self.fd)
+                self.fd = None
+        return False
+
+
 class DaemonController:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -194,6 +306,8 @@ class DaemonController:
         self._last_wifi_beat = 0.0
         self.conn_events_file = os.path.join(self.state_dir, "connectivity_events.jsonl")
         self.conn_state_file = os.path.join(self.state_dir, "connectivity_state.json")
+        self.conn_lock_file = os.path.join(self.state_dir, "connectivity_events.lock")
+        self.rsync_spool_file = os.path.join(self.state_dir, RSYNC_SPOOL_NAME)
         self._conn_lock = threading.RLock()
         try:
             self._node_id = re.sub(r"[^A-Za-z0-9._-]+", "-", socket.gethostname())[:40] or "teslausb"
@@ -203,6 +317,10 @@ class DaemonController:
         self._last_heartbeat_error = None
         self._last_heartbeat_latency_ms = None
         self._ts_ping_timeout_flag = None
+        self._ts_path = None            # last known Tailscale path to the server: {"path","derp"}
+        self._ts_path_checked = 0.0
+        self._clk_wall = None
+        self._clk_mono = None
         # Dashboard "transfer sentry" settings, written where the read-only rootfs scripts can read them
         # (/mutable is the writable data partition; STATE_DIR defaults to /mutable/teslausb-daemon).
         mutable_dir = os.path.dirname(os.path.abspath(self.state_dir))
@@ -1074,7 +1192,157 @@ class DaemonController:
             res.update({"state": "Error", "error": str(e)})
             return res
 
+    def probe_tailscale_path(self, ts_sample, now=None):
+        """Check whether the Tailscale path to the server is direct or relayed via DERP.
+
+        Runs 'tailscale ping --c 1 <server>' at most every TS_PATH_PING_INTERVAL seconds while
+        Tailscale is online, and reuses the ping already done by sample_tailscale when present.
+        Returns {"path": "direct"|"relay", "derp": region|None} or None when unknown.
+        """
+        t = float(now) if now is not None else time.time()
+        if not ts_sample or not ts_sample.get("available") or not ts_sample.get("online"):
+            return self._ts_path
+        pp = ts_sample.get("peer_ping") or {}
+        if pp.get("ok") and pp.get("detail"):
+            got = parse_tailscale_path(pp["detail"])
+            if got:
+                self._ts_path = got
+                self._ts_path_checked = t
+                return got
+        if self._ts_path is not None and (t - self._ts_path_checked) < TS_PATH_PING_INTERVAL:
+            return self._ts_path
+        self._ts_path_checked = t
+        ts_bin = shutil.which("tailscale") or ("/usr/bin/tailscale" if os.path.exists("/usr/bin/tailscale") else None)
+        peer = self._tailscale_peer_host()
+        if not ts_bin or not peer:
+            return self._ts_path
+        try:
+            ok, detail = self._tailscale_ping_peer(ts_bin, peer)
+        except Exception:
+            ok, detail = False, ""
+        got = parse_tailscale_path(detail) if ok else None
+        if got:
+            self._ts_path = got
+        return self._ts_path
+
+    # ---- Clock jump correction (Pi without RTC boots with a stale clock, then NTP steps it) ----
+    def check_clock_jump(self, now=None, mono=None):
+        """Detect a wall-clock step and re-stamp buffered (not yet acknowledged) connectivity events.
+
+        Events recorded before the step carry the stale clock; shifting them by the jump puts them on
+        the corrected timeline so the server matches them to the right session. Returns the jump in
+        seconds (0 when none).
+        """
+        wall = float(now) if now is not None else time.time()
+        m = float(mono) if mono is not None else time.monotonic()
+        if self._clk_wall is None:
+            self._clk_wall, self._clk_mono = wall, m
+            return 0.0
+        jump = (wall - self._clk_wall) - (m - self._clk_mono)
+        self._clk_wall, self._clk_mono = wall, m
+        if abs(jump) < CLOCK_JUMP_SEC:
+            return 0.0
+        n = self.shift_unacked_events(jump, detected_at=wall)
+        LOG.info("Clock jump of %.0f s detected; re-stamped %d buffered connectivity event(s)", jump, n)
+        return jump
+
+    def shift_unacked_events(self, jump, detected_at=None):
+        with self._conn_lock, self._conn_file_lock():
+            if not os.path.isfile(self.conn_events_file):
+                return 0
+            acked = self._read_conn_state()["acked_seq"]
+            out = []
+            n = 0
+            try:
+                with open(self.conn_events_file, "r", encoding="utf-8") as f:
+                    for raw in f:
+                        line = raw.strip()
+                        if not line:
+                            continue
+                        try:
+                            ev = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(ev, dict) and int(ev.get("seq", 0)) > acked and ev.get("ts_epoch") is not None:
+                            old = float(ev["ts_epoch"])
+                            new = old + jump
+                            meta = ev.get("meta") if isinstance(ev.get("meta"), dict) else {}
+                            meta.setdefault("orig_ts_epoch", round(old, 3))
+                            meta["clock_shift_sec"] = round(float(meta.get("clock_shift_sec") or 0) + jump, 3)
+                            ev["meta"] = meta
+                            ev["ts_epoch"] = round(new, 3)
+                            ev["timestamp"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(new))
+                            n += 1
+                        out.append(json.dumps(ev, ensure_ascii=False) + "\n")
+                if n:
+                    atomic_write_text(self.conn_events_file, "".join(out))
+            except (OSError, ValueError, TypeError) as e:
+                LOG.warning("Could not re-stamp connectivity events: %s", e)
+                return 0
+            return n
+
+    # ---- rsync (SSH) results recorded by archive-clips.sh ----
+    def ingest_rsync_spool(self):
+        """Move rsync start/ok/fail records written by archive-clips.sh into the connectivity ring buffer."""
+        if not os.path.isfile(self.rsync_spool_file):
+            return 0
+        with self._conn_lock:
+            try:
+                with open(self.rsync_spool_file, "r+", encoding="utf-8") as f:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+                    lines = f.readlines()
+                    f.seek(0)
+                    f.truncate()
+                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            except OSError as e:
+                LOG.debug("Could not read rsync spool: %s", e)
+                return 0
+        n = 0
+        for raw in lines:
+            try:
+                rec = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            self.record_rsync_result(rec.get("result"), rec.get("rc"), rec.get("log", ""), ts_epoch=rec.get("ts_epoch"),
+                                     duration=rec.get("duration_sec"))
+            n += 1
+        return n
+
+    def record_rsync_result(self, result, rc, log_text="", ts_epoch=None, duration=None):
+        result = str(result or "").lower()
+        step = {"ok": "rsync_ok", "start": "rsync_start", "fail": "rsync_fail"}.get(result, "rsync_fail")
+        try:
+            rc_i = int(rc)
+        except (TypeError, ValueError):
+            rc_i = None
+        meta = {"rc": rc_i}
+        if duration is not None:
+            try:
+                meta["duration_sec"] = int(float(duration))
+            except (TypeError, ValueError):
+                pass
+        error = None
+        if step == "rsync_fail":
+            kind, reason = classify_rsync_error(rc_i, log_text)
+            meta["kind"] = kind
+            meta["reason"] = reason
+            snippet = rsync_error_snippet(log_text)
+            error = reason + (("：" + snippet) if snippet else "")
+            detail = "rsync (SSH) failed"
+        elif step == "rsync_ok":
+            detail = "rsync (SSH) finished (exit %s)" % (rc_i if rc_i is not None else 0)
+        else:
+            detail = "rsync (SSH) started"
+        return self.emit_connectivity_event("basic", step, detail=detail, error=error, meta=meta,
+                                            failed_step="rsync" if step == "rsync_fail" else None,
+                                            ts_epoch=ts_epoch)
+
     # ---- Structured connectivity event ring buffer (offline-safe under STATE_DIR) ----
+    def _conn_file_lock(self):
+        return _FileLock(self.conn_lock_file, self.state_dir)
+
     def _read_conn_state(self):
         st = read_json(self.conn_state_file, None)
         if not isinstance(st, dict):
@@ -1104,7 +1372,7 @@ class DaemonController:
         tier_norm = "basic" if str(tier).lower() == "basic" else "advanced"
         ssid_norm = None if (ssid is None or ssid == "" or ssid == "-") else str(ssid)[:64]
         rssi_norm = self._parse_int_or_none(rssi_dbm)
-        with self._conn_lock:
+        with self._conn_lock, self._conn_file_lock():
             st = self._read_conn_state()
             seq = st["seq"] + 1
             st["seq"] = seq
@@ -1444,6 +1712,24 @@ class DaemonController:
             tr["ts_state"] = ts_state
             tr["ts_derp"] = ts_derp
 
+        # Tailscale path to the server: direct vs DERP relay (advanced event on first observation / change)
+        ts_path = ts_sample.get("path") if ts_avail else None
+        if ts_online and ts_path in ("direct", "relay"):
+            ts_path_derp = ts_sample.get("path_derp")
+            if tr.get("ts_path") != ts_path or tr.get("ts_path_derp") != ts_path_derp:
+                label = "直連" if ts_path == "direct" else ("中繼（DERP %s）" % ts_path_derp if ts_path_derp and ts_path_derp != "peer-relay" else "中繼（DERP）")
+                emitted.append(self.emit_connectivity_event(
+                    "advanced",
+                    "tailscale_path",
+                    ssid=ssid,
+                    rssi_dbm=rssi,
+                    detail="Tailscale 路徑：%s" % label,
+                    meta={"path": ts_path, "derp": ts_path_derp},
+                    ts_epoch=t,
+                ))
+                tr["ts_path"] = ts_path
+                tr["ts_path_derp"] = ts_path_derp
+
         # Step 4: NAS server connected / error
         ts_ready_for_nas = (ts_online is True) if ts_avail else wifi_connected
         if nas_up and ts_ready_for_nas:
@@ -1555,6 +1841,9 @@ class DaemonController:
             body["tailscale_ip"] = ts_sample.get("ip")
             body["tailscale_hostname"] = ts_sample.get("hostname")
             body["tailscale_derp"] = ts_sample.get("derp")
+            if ts_sample.get("path") in ("direct", "relay"):
+                body["tailscale_path"] = ts_sample.get("path")
+                body["tailscale_path_derp"] = ts_sample.get("path_derp") or ""
         t0 = time.monotonic()
         try:
             status, _ = self.api_request("POST", "/api/v1/daemon/heartbeat", body, timeout=8)
@@ -1607,7 +1896,19 @@ class DaemonController:
             scan_res = None
             if (not self._conn_tracker["initialized"]) or wifi_disconnected:
                 scan_res = self.scan_wifi(active=wifi_disconnected)
+            self.check_clock_jump()
             ts_sample = self.sample_tailscale()
+            try:
+                self.probe_tailscale_path(ts_sample)
+            except Exception as e:
+                LOG.debug("probe_tailscale_path failed: %s", e)
+            if isinstance(ts_sample, dict) and self._ts_path:
+                ts_sample["path"] = self._ts_path.get("path")
+                ts_sample["path_derp"] = self._ts_path.get("derp")
+            try:
+                self.ingest_rsync_spool()
+            except Exception as e:
+                LOG.debug("ingest_rsync_spool failed: %s", e)
             nas_up = False
             nas_err = None
             if self.cfg["server_url"]:
@@ -1682,6 +1983,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="TeslaUSB Pi Daemon & Hook CLI")
     parser.add_argument("--check-pause", action="store_true", help="Sync with server (3s) and exit 1 if paused, 0 if not")
     parser.add_argument("--flush-deletes", action="store_true", help="Run USB-safe pending deletes if idle")
+    parser.add_argument("--record-rsync", choices=["start", "ok", "fail"],
+                        help="Record an rsync (SSH) result from archive-clips.sh into the connectivity log")
+    parser.add_argument("--rsync-rc", default=None, help="rsync exit code for --record-rsync")
+    parser.add_argument("--rsync-log", default=None, help="rsync output/stderr file for --record-rsync")
+    parser.add_argument("--rsync-duration", default=None, help="rsync duration in seconds for --record-rsync")
     parser.add_argument("--push-wifi", action="store_true", help="Push unsent wifi.log lines to server")
     parser.add_argument("--post-lifecycle", choices=["connect", "disconnect"], help="Post lifecycle event to server")
     parser.add_argument("--post-plan", metavar="JSON_FILE", help="Post plan manifest JSON file to server")
@@ -1696,6 +2002,20 @@ def main(argv=None):
         ctrl.quick_sync(timeout=3.0)
         paused = ctrl.get_pause_state().get("paused", False)
         return 1 if paused else 0
+
+    if args.record_rsync:
+        text = ""
+        if args.rsync_log:
+            try:
+                with open(args.rsync_log, "r", encoding="utf-8", errors="replace") as f:
+                    text = f.read()[-8000:]
+            except OSError:
+                text = ""
+        try:
+            ctrl.record_rsync_result(args.record_rsync, args.rsync_rc, text, duration=args.rsync_duration)
+        except Exception as e:
+            LOG.warning("record-rsync failed: %s", e)
+        return 0
 
     if args.flush_deletes:
         res = ctrl.flush_pending_deletes()

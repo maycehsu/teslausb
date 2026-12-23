@@ -48,7 +48,13 @@ STEP_ZH = {
     "tailscale_detail": "Tailscale 明細",
     "nas_retry": "Server 重試",
     "daemon_start": "Daemon 啟動",
+    "rsync_start": "rsync (SSH) 開始",
+    "rsync_ok": "rsync (SSH) 完成",
+    "rsync_fail": "rsync (SSH) 失敗",
+    "tailscale_path": "Tailscale 路徑",
 }
+
+PENDING_TITLE = "連線中斷（原因待確認）"
 
 
 def _f(x, d=None):
@@ -85,8 +91,32 @@ def _new(start):
     return {"start": start, "events": [], "nas": [], "marks": [], "closed": False, "last": start, "boundary": None}
 
 
+def path_label(path, derp=None):
+    """'直連' / '中繼（DERP hkg）' / '中繼（DERP）' -- never a raw address."""
+    if path == "direct":
+        return "直連"
+    if path == "relay":
+        d = str(derp or "").strip()
+        if d and d != "peer-relay" and d.replace("-", "").replace("_", "").isalnum() and not any(ch.isdigit() for ch in d[:1]):
+            return "中繼（DERP %s）" % d
+        return "中繼（DERP）"
+    return None
+
+
+def _server_marks(nas_sessions):
+    """Server-side SSH marks (connect / push-start / push-finish / disconnect) from the NAS sessions."""
+    out = []
+    for ns in nas_sessions or []:
+        for c in ns.get("conns") or []:
+            k = str(c.get("kind") or "")
+            if k.startswith("mark:") and _f(c.get("start")) is not None:
+                out.append((_f(c["start"]), k[5:]))
+    out.sort()
+    return out
+
+
 def build_sessions(events, nas_sessions=None, marks=None, daemon_connected=None, now=None,
-                   gap=GAP_SEC, limit=50, daemon_status=None):
+                   gap=GAP_SEC, limit=50, daemon_status=None, server_marks=None):
     """Return list of session dicts, newest first.
 
     events: connectivity event dicts (any order) with ts_epoch, step, tier, ...
@@ -173,6 +203,13 @@ def build_sessions(events, nas_sessions=None, marks=None, daemon_connected=None,
             if s["start"] - 5 <= mk <= s["last"] + gap:
                 s["marks"].append(mk)
                 s["last"] = max(s["last"], mk)
+                break
+
+    # attach server SSH marks (push-start / push-finish / connect / disconnect) to the session covering them
+    for mt, label in (server_marks or []):
+        for s in sessions:
+            if s["start"] - 5 <= mt <= s["last"] + gap:
+                s.setdefault("smarks", []).append((mt, label))
                 break
 
     out = []
@@ -408,7 +445,78 @@ def _summarize(s, idx, n, nxt, daemon_connected, now, gap, daemon_status=None):
                         files, nbytes, tsum, tstate, nas_statuses, label, code, kind, tl)
     res["transfer"]["avg_bps"] = avg_bps
     res.update(_classify_outcome(s, res, daemon_status))
+    _apply_rsync_and_pending(s, res, is_last, daemon_connected)
+    res.update(_tailscale_path(s, res, is_last, daemon_status))
+    # rsync stage (4th stage): only meaningful in the detail view
+    rf = [e for e in evs if e.get("step") == "rsync_fail"]
+    ro = [e for e in evs if e.get("step") == "rsync_ok"]
+    if res.get("failed_stage") == "rsync":
+        rst = "fail"
+    elif ro or files > 0:
+        rst = "ok"
+    else:
+        rst = "none"
+    res["rsync"] = {"status": rst, "failures": len(rf)}
     return res
+
+
+def _rsync_fail_info(e):
+    meta = e.get("meta") if isinstance(e.get("meta"), dict) else {}
+    kind = meta.get("kind") or "transfer"
+    rc = meta.get("rc")
+    reason = meta.get("reason")
+    err = str(e.get("error") or "")
+    if not reason:
+        reason = err.split("：")[0] if err else ("rsync 失敗 (exit %s)" % rc if rc is not None else "rsync 失敗")
+    detail = ""
+    if "：" in err:
+        detail = err.split("：", 1)[1].strip()
+    text = reason + (("：" + detail) if detail and detail not in reason else "")
+    return kind, text[:300]
+
+
+def _apply_rsync_and_pending(s, res, is_last, daemon_connected):
+    """rsync (SSH) failures decide the session result; an unfinished push with no known cause is 'pending'.
+
+    Because sessions are rebuilt from all stored events on every request, Pi events uploaded after a
+    reconnect (with their original timestamps) are matched back into the earlier session here and
+    replace the pending / unknown result with the real cause.
+    """
+    evs = s["events"]
+    files = int(res["transfer"].get("files") or 0)
+    fails = [e for e in evs if e.get("step") == "rsync_fail"]
+    if fails:
+        last_fail = fails[-1]
+        tf = _f(last_fail.get("ts_epoch"), 0)
+        recovered = any(e.get("step") == "rsync_ok" and _f(e.get("ts_epoch"), 0) > tf for e in evs)
+        if not recovered:
+            kind, text = _rsync_fail_info(last_fail)
+            title = "rsync 連線失敗" if (kind == "connect" and files == 0) else "rsync 傳輸失敗"
+            res.update({"outcome": "failed", "status_title": title, "status_kind": "bad",
+                        "failed_stage": "rsync", "failed_stage_label": "rsync (SSH)",
+                        "failure_reason": text, "pending_reason": False})
+            if res["transfer"].get("state") in ("none", "not_started") and files == 0:
+                res["transfer"]["summary"] = "未傳輸（rsync 失敗）"
+            return
+    if res.get("ongoing") or res.get("outcome") == "failed":
+        return
+    smarks = sorted(s.get("smarks") or [])
+    labels = [lb for _, lb in smarks]
+    if "push-start" in labels and files == 0:
+        i = len(labels) - 1 - labels[::-1].index("push-start")
+        after = labels[i + 1:]
+        finished = "push-finish" in after
+        if not finished:
+            # Pi began pushing but the server never saw the push finish and no file arrived.
+            # If the Pi log later explains why (disconnect / sleep / stage error), keep that result.
+            explained = any((e.get("step") or "") in ("pi_sleep", "power_off", "wifi_disconnected")
+                            or _stage_of_error(e) == "wifi" for e in evs
+                            if _f(e.get("ts_epoch"), 0) >= smarks[i][0] - 5)
+            if not explained:
+                res.update({"outcome": "pending", "status_title": PENDING_TITLE, "status_kind": "warn",
+                            "failed_stage": None, "failed_stage_label": None, "failure_reason": None,
+                            "pending_reason": True})
+                res["transfer"]["summary"] = "傳輸未完成"
 
 
 def _build_result(s, start, end, end_ts, dur_to, ongoing, wifi_stage, ts_stage, nas_ok, nas_failed, st,
@@ -434,7 +542,7 @@ def _build_result(s, start, end, end_ts, dur_to, ongoing, wifi_stage, ts_stage, 
 
 
 
-STAGE_ZH = {"wifi": "Wi-Fi", "tailscale": "Tailscale", "nas": "Server", "transfer": "傳輸"}
+STAGE_ZH = {"wifi": "Wi-Fi", "tailscale": "Tailscale", "nas": "Server", "transfer": "傳輸", "rsync": "rsync (SSH)"}
 FAIL_TITLE = {"wifi": "Wi-Fi 連線失敗", "tailscale": "Tailscale 連線失敗",
               "nas": "Server 連線失敗", "transfer": "傳輸中斷"}
 
@@ -558,6 +666,19 @@ def _classify_outcome(s, res, daemon_status):
             "failure_reason": reason if failed_stage else None}
 
 
+def _tailscale_path(s, res, is_last, daemon_status):
+    """Tailscale path (direct / DERP relay) observed during the session."""
+    path = derp = None
+    for e in s["events"]:
+        meta = e.get("meta") if isinstance(e.get("meta"), dict) else {}
+        if e.get("step") == "tailscale_path" and meta.get("path") in ("direct", "relay"):
+            path, derp = meta.get("path"), meta.get("derp")
+    if path is None and is_last and res.get("ongoing") and daemon_status:
+        if daemon_status.get("tailscale_path") in ("direct", "relay"):
+            path, derp = daemon_status.get("tailscale_path"), daemon_status.get("tailscale_path_derp")
+    return {"ts_path": path, "ts_path_derp": derp, "ts_path_label": path_label(path, derp)}
+
+
 def collect(ctrl, data, level="all", limit=50, now=None):
     """Convenience: gather inputs from the control store and report data."""
     events = ctrl.list_connectivity_events(level="all", limit=500) if ctrl is not None else []
@@ -572,4 +693,4 @@ def collect(ctrl, data, level="all", limit=50, now=None):
             ds = None
     data = data or {}
     return build_sessions(events, data.get("sessions") or [], data.get("marks") or {}, dc, now=now, limit=limit,
-                          daemon_status=ds)
+                          daemon_status=ds, server_marks=_server_marks(data.get("sessions")))

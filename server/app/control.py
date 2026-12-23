@@ -271,6 +271,7 @@ class ControlStore:
                 "daemon_version", "current_ssid", "signal_dbm", "freq", "rate",
                 "upload_state", "synced_pause_state",
                 "tailscale_online", "tailscale_state", "tailscale_ip", "tailscale_hostname", "tailscale_derp",
+                "tailscale_path", "tailscale_path_derp",
                 "synced_sentry_on_transfer", "synced_sentry_min_battery_pct",
                 "last_battery_pct", "last_battery_at", "last_sentry_decision",
             ):
@@ -306,6 +307,8 @@ class ControlStore:
                 tailscale_ip=cur.get("tailscale_ip"),
                 tailscale_hostname=cur.get("tailscale_hostname"),
                 tailscale_derp=cur.get("tailscale_derp"),
+                tailscale_path=cur.get("tailscale_path"),
+                tailscale_path_derp=cur.get("tailscale_path_derp") or None,
                 synced_sentry_on_transfer=cur.get("synced_sentry_on_transfer"),
                 synced_sentry_min_battery_pct=cur.get("synced_sentry_min_battery_pct"),
                 last_battery_pct=cur.get("last_battery_pct"),
