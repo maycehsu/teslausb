@@ -3181,7 +3181,7 @@ def session_cards_html(sessions):
         if rs in ("ok", "fail"):
             d.append(_info_row("sync", "red" if rs == "fail" else "green", "rsync (SSH)", "失敗" if rs == "fail" else "成功",
                                "bad" if rs == "fail" else "ok"))
-        if not failed and s.get("end_reason") and s.get("end_reason") not in (title, "連線中"):
+        if not failed and outcome != "pending" and s.get("end_reason") and s.get("end_reason") not in (title, "連線中"):
             d.append(_info_row("clock", "grey", "結束方式", s.get("end_reason"), "off"))
         d.append("</div>")
         d.append("<div class='dv-sec'>統計</div><div class='stat-card'><div class='stat-grid'>")
@@ -3278,8 +3278,10 @@ def _session_bar(s, max_dur):
         else:
             color = "#FF9500"
         left = _speed_txt(bps) if bps else "已傳 %d 檔" % files
+    elif s.get("outcome") == "pending":
+        color, left = "#FF9500", tr.get("summary") or "傳輸中斷"
     else:
-        color, left = "#B8C7D9", "無檔案待傳" if (tr.get("state") != "not_started") else "未傳輸"
+        color, left = "#B8C7D9", (tr.get("summary") or "無檔案待傳") if (tr.get("state") != "not_started") else "未傳輸"
     pct = _bar_pct(s.get("duration_sec"), max_dur)
     return ("<div class='tlbar'><span class='tl-l'>%s</span><span class='tl-track'><i style='width:%d%%;background:%s'></i></span>"
             "<span class='tl-r'>%s</span></div>" % (esc(left), pct, color, esc(_dur_zh(s.get("duration_sec")))))
@@ -3509,7 +3511,7 @@ def overview_html(data, days, n, ctrl=None):
         lib = "近 7 日 %d 個事件 · 共 %d" % (cc["week"], cc["total"])
     if lastsess:
         lt = session_status(lastsess)[0]
-        lsum = (lastsess.get("transfer") or {}).get("summary") or ""
+        lsum = _session_files_txt(lastsess) if lastsess.get("transfer") else ""
         ls = lt if (not lsum or lsum == lt) else "%s · %s" % (lt, lsum)
     else:
         ls = "尚無同步紀錄"

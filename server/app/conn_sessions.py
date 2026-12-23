@@ -463,7 +463,33 @@ def _summarize(s, idx, n, nxt, daemon_connected, now, gap, daemon_status=None):
     else:
         rst = "none"
     res["rsync"] = {"status": rst, "failures": len(rf)}
+    _fix_transfer_summary(res)
     return res
+
+
+def _fix_transfer_summary(res):
+    """A 0-file session only says 無檔案待傳 when it really finished with nothing to send.
+
+    pending / interrupted -> 傳輸中斷; failed at rsync -> 傳輸失敗; failed before transfer
+    (Wi-Fi / Tailscale / Server) -> 未開始.
+    """
+    tr = res.get("transfer") or {}
+    if int(tr.get("files") or 0) > 0:
+        return
+    outcome = res.get("outcome")
+    fs = res.get("failed_stage")
+    if outcome == "pending":
+        tr["summary"] = "傳輸中斷"
+    elif outcome == "failed":
+        if fs == "rsync":
+            tr["summary"] = "傳輸失敗"
+        elif fs in ("wifi", "tailscale", "nas"):
+            tr["summary"] = "未開始"
+        else:
+            tr["summary"] = "傳輸中斷"
+    elif outcome == "ended" and tr.get("summary") == "無檔案待傳" and res.get("end_reason_code") not in ("no_files", "sync_done"):
+        # ended without a clean finish and nothing transferred: do not claim there was nothing to send
+        tr["summary"] = "未傳輸"
 
 
 def _rsync_fail_info(e):
@@ -501,8 +527,6 @@ def _apply_rsync_and_pending(s, res, is_last, daemon_connected):
             res.update({"outcome": "failed", "status_title": title, "status_kind": "bad",
                         "failed_stage": "rsync", "failed_stage_label": "rsync (SSH)",
                         "failure_reason": text, "pending_reason": False})
-            if res["transfer"].get("state") in ("none", "not_started") and files == 0:
-                res["transfer"]["summary"] = "未傳輸（rsync 失敗）"
             return
     if res.get("ongoing") or res.get("outcome") == "failed":
         return

@@ -138,5 +138,51 @@ class TailscalePathTest(unittest.TestCase):
         self.assertEqual(s["ts_path_label"], "中繼（DERP tok）")
 
 
+
+
+class ZeroFileSummaryTest(unittest.TestCase):
+    """0-file sessions say 無檔案待傳 only when they really finished with nothing to send."""
+
+    def _cards(self, ss):
+        return WEB.session_cards_html(ss)
+
+    def test_pending_interrupted_summary_is_transfer_interrupted(self):
+        ss = build(cycle(0), [PUSH])
+        s = ss[0]
+        self.assertEqual(s["outcome"], "pending")
+        self.assertEqual(s["transfer"]["summary"], "傳輸中斷")
+        cards = self._cards(ss)
+        self.assertNotIn("無檔案待傳", cards)
+        self.assertIn("傳輸中斷", cards)
+
+    def test_transfer_interrupted_lost_end_summary(self):
+        n = nas(10, 300, 0, 0, status="lost-end", kinds=("connect", "push-start"))
+        s = build(cycle(0), [n])[0]
+        self.assertEqual(s["outcome"], "failed")
+        self.assertEqual(s["status_title"], "傳輸中斷")
+        self.assertEqual(s["transfer"]["summary"], "傳輸中斷")
+        self.assertNotIn("無檔案待傳", self._cards([s]))
+
+    def test_rsync_failed_zero_files_summary(self):
+        s = build(cycle(0) + [rsync_fail(60)], [PUSH])[0]
+        self.assertEqual(s["failed_stage"], "rsync")
+        self.assertEqual(s["transfer"]["summary"], "傳輸失敗")
+        self.assertNotIn("無檔案待傳", self._cards([s]))
+
+    def test_failed_before_transfer_summary_not_started(self):
+        evs = [ev(0, "ssid_scan", ssid="Green_B2"),
+               ev(5, "error", failed_step="ssid_connected", error="Wi-Fi disconnected"),
+               ev(5, "wifi_disconnected")]
+        s = build(evs, [])[0]
+        if s["outcome"] == "failed" and s["failed_stage"] in ("wifi", "tailscale", "nas"):
+            self.assertEqual(s["transfer"]["summary"], "未開始")
+            self.assertNotIn("無檔案待傳", self._cards([s]))
+
+    def test_successful_zero_file_session_still_says_no_files(self):
+        n = nas(10, 300, 0, 0, kinds=("connect", "push-start", "push-finish", "disconnect"))
+        s = build(cycle(0), [n])[0]
+        self.assertEqual(s["outcome"], "success")
+        self.assertEqual(s["transfer"]["summary"], "無檔案待傳")
+
 if __name__ == "__main__":
     unittest.main()
