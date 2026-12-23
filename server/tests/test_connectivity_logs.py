@@ -219,16 +219,18 @@ class ConnectivityLogsServerTest(unittest.TestCase):
             self.assertTrue(status_json["daemon"]["tailscale_online"])
             self.assertEqual(status_json["connectivity_summary"]["last_disconnect_step"], "nas_connected")
 
-            # GET / renders Tailscale as 線上 (NOT 未知!) and Basic view
+            # GET / renders Tailscale as 線上 (NOT 未知!); the Basic log view moved to /diagnostics (Phase 1 tabs)
             st, html = self._req("GET", "/")
             self.assertEqual(st, 200)
             self.assertIn("teslausb-m4-test", html)
             self.assertIn("線上", html)
             self.assertNotIn("><i></i>未知<", html)
-            self.assertIn("上次斷線步驟：連上 NAS", html)
-            self.assertIn("② 連上 SSID", html)
-            self.assertIn("⑤ 錯誤 · 連上 NAS", html)
-            self.assertNotIn("ADV_ONLY_SIGNAL_MARKER", html)
+            st, dhtml = self._req("GET", "/diagnostics")
+            self.assertEqual(st, 200)
+            self.assertIn("上次斷線步驟：連上 NAS", dhtml)
+            self.assertIn("② 連上 SSID", dhtml)
+            self.assertIn("⑤ 錯誤 · 連上 NAS", dhtml)
+            self.assertNotIn("ADV_ONLY_SIGNAL_MARKER", dhtml)
 
             # GET /fragment/live?wifi=1&conn_level=advanced shows advanced events too
             st, adv_html = self._req("GET", "/fragment/live?wifi=1&conn_level=advanced")

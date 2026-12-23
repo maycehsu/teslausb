@@ -489,6 +489,63 @@ def handle_api_v1(handler, method, raw_path, qs):
             handler.server.hub.unsubscribe(q)
         return True
 
+    # ---- Web-UI aliases (same payloads as /web/control/*), for clients of /api/v1 ----
+    if method == "GET" and sub == "control/state":
+        handler._json(200, ctrl.summary())
+        return True
+    if method == "POST" and sub == "control/pause":
+        body, err = _read_json_body(handler, 8192)
+        if err:
+            handler._json(400, dict(error=err))
+            return True
+        if "paused" not in body or not isinstance(body["paused"], bool):
+            handler._json(400, dict(error="paused boolean required"))
+            return True
+        st, cmd = ctrl.set_pause(
+            paused=body["paused"],
+            updated_by=body.get("updated_by") or "api",
+            reason=body.get("reason") or "",
+            interrupt_now=bool(body.get("interrupt_now", False)),
+            resume_now=bool(body.get("resume_now", False)),
+        )
+        handler._json(200, dict(ok=True, pause=st, queued_command=cmd))
+        return True
+    if sub == "control/excludes" or sub.startswith("control/excludes/"):
+        if sub == "control/excludes" and method == "GET":
+            handler._json(200, dict(excludes=ctrl.list_excludes()))
+            return True
+        handler._json(405, dict(error="method not allowed"))
+        return True
+    if method == "POST" and sub == "control/exclude/remove":
+        body, err = _read_json_body(handler, 8192)
+        if err:
+            handler._json(400, dict(error=err))
+            return True
+        try:
+            ok = ctrl.remove_exclude(body.get("category"), body.get("event_id"))
+        except ValueError as e:
+            handler._json(400, dict(error=str(e)))
+            return True
+        handler._json(200, dict(ok=ok))
+        return True
+    if method == "POST" and sub == "control/exclude/add":
+        body, err = _read_json_body(handler, 8192)
+        if err:
+            handler._json(400, dict(error=err))
+            return True
+        try:
+            ex = ctrl.add_exclude(
+                body.get("category"),
+                body.get("event_id"),
+                delete_from_pi=bool(body.get("delete_from_pi", False)),
+                reason=body.get("reason") or "",
+            )
+        except ValueError as e:
+            handler._json(400, dict(error=str(e)))
+            return True
+        handler._json(201, dict(ok=True, exclude=ex))
+        return True
+
     # ---- Pause switch ----
     if sub == "control/pause":
         if method == "GET":

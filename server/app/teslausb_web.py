@@ -46,6 +46,7 @@ import telemetry as TM
 import live as LV
 import control as CTRL
 import api_v1 as API1
+import ui_shell as UI
 
 NAS_BASE = CFG.state_dir()
 PI = CFG.pi_ip()
@@ -583,7 +584,7 @@ def chart_svg(daily):
 
 CSS = """
 :root{color-scheme:dark light;--bg:#0b0f14;--panel:#141a22;--panel2:#1b2430;--line:#263142;--txt:#e8eef6;--mut:#8d9db3;--accent:#4ea1ff;--accent2:#2f6fe0;--ok:#3ddc97;--bad:#ff6b6b;--warn:#f5a524}
-@media (prefers-color-scheme:light){:root{--bg:#f2f5f9;--panel:#fff;--panel2:#eef2f7;--line:#dbe2ea;--txt:#15202c;--mut:#5b6a7c;--accent:#1d6fdc;--accent2:#1858b5;--ok:#12804f;--bad:#c62f2f;--warn:#a85f00}}
+@media (prefers-color-scheme:never){:root{--bg:#f2f5f9;--panel:#fff;--panel2:#eef2f7;--line:#dbe2ea;--txt:#15202c;--mut:#5b6a7c;--accent:#1d6fdc;--accent2:#1858b5;--ok:#12804f;--bad:#c62f2f;--warn:#a85f00}}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html{-webkit-text-size-adjust:100%}
 body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang TC","Noto Sans TC","Microsoft JhengHei","Segoe UI",Helvetica,Arial,sans-serif;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
@@ -808,7 +809,7 @@ def live_panel(v):
         chip = "<span class='chip ok'>✓ 已完成</span>"
     sub = "第 %d 次連線" % v["connections"]
     if v["failed_connections"]: sub += " · 已中斷 %d 次後續傳" % v["failed_connections"]
-    h = ["<h2>即時傳輸 <small>由 NAS 直接量測 · 即時推送</small></h2><div class='panel'>"]
+    h = ["<h2>即時傳輸</h2><div class='panel'>"]
     h.append("<div style='display:flex;gap:10px;align-items:center;flex-wrap:wrap'>%s <span class='muted'>%s · 本次開始 %s</span></div>" % (chip, esc(sub), esc(hm(v["session_start"]))))
     if st == "running": rate = "%.2f MB/s" % v["rate_MBps"]; rsub = "平均 %s" % (("%.2f MB/s" % v["avg_MBps"]) if v["avg_MBps"] else "-")
     elif st == "stalled": rate = "0 MB/s"; rsub = "斷線前 %.2f MB/s" % v["rate_last_MBps"]
@@ -856,7 +857,7 @@ def live_payload(src):
     """JSON for one SSE event: live numbers + the rendered panel + a signature that changes when the rest of the page should reload."""
     data = build(src, 7)
     v = data.get("live")
-    return json.dumps(dict(t=time.time(), live=v, html=live_panel(v), sig=(v or {}).get("sig"), active=bool(v and v["state"] in ("running", "stalled"))),
+    return json.dumps(dict(t=time.time(), live=v, html=live_panel(v), html_overview=live_card(v, data), sig=(v or {}).get("sig"), active=bool(v and v["state"] in ("running", "stalled"))),
                       ensure_ascii=False, separators=(",", ":"))
 
 
@@ -1461,7 +1462,7 @@ function tick(){
   var qs=(location.search||'').replace(/^\?/,'');
   for(var fid in foldOpen){if(foldOpen[fid])qs+=(qs?'&':'')+foldParam[fid]+'=1';}
   if(connLevel==='advanced')qs+=(qs?'&':'')+'conn_level=advanced';
-  fetch('/fragment/live'+(qs?'?'+qs:''),{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error(r.status);return r.text()})
+  fetch((live&&live.getAttribute('data-src')||'/fragment/live')+(qs?'?'+qs:''),{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error(r.status);return r.text()})
   .then(function(t){
     var open=$$('details',live).map(function(d){return d.open});
     live.innerHTML=t; lastFull=Date.now(); $$('details',live).forEach(function(d,i){if(open[i])d.open=true;});
@@ -1481,7 +1482,7 @@ function startStream(){
   es.addEventListener('live',function(ev){
     var d; try{d=JSON.parse(ev.data)}catch(e){return}
     lastEv=Date.now();
-    var lp=$('#livepanel'); if(lp&&typeof d.html==='string')lp.innerHTML=d.html;
+    var lp=$('#livepanel'); var ov=!!(live&&live.getAttribute('data-src')); var hh=(ov&&typeof d.html_overview==='string')?d.html_overview:d.html; if(lp&&typeof hh==='string')lp.innerHTML=hh;
     var t=new Date(); if(stamp)stamp.textContent='更新於 '+pad(t.getHours())+':'+pad(t.getMinutes())+':'+pad(t.getSeconds())+'（即時）';
     if(pulse)pulse.className='pulse';
     var sg=JSON.stringify(d.sig); if(lastSig!==null&&sg!==lastSig)tick(); lastSig=sg;
@@ -1607,7 +1608,7 @@ function ctrlRemoveExclude(cat, ev){
 
 def page(data, days, n, local=False, ctrl=None):
     return ("<!doctype html><html lang='zh-Hant'><head><meta charset='utf-8'>"
-            "<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'><meta name='color-scheme' content='dark light'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'><meta name='color-scheme' content='dark'>"
             "<meta name='theme-color' content='#0b0f14'><title>TeslaUSB 監控</title><style>%s</style></head><body><main>"
             "<header class='top'><div><h1>🚗 TeslaUSB 監控</h1><div class='sub'><span class='pulse' id='pulse'></span><span id='stamp'>更新於 %s</span> · 即時推送（斷線自動重連，備援每 3–10 秒輪詢）</div></div><nav class='nav'><a class='on' href='/'>監控</a><a href='/cam'>🎥 行車紀錄</a></nav></header>"
             "%s<div id='live'>%s</div>%s%s"
@@ -1653,6 +1654,13 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store"); self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         if not self._head: self.wfile.write(b)
+
+    def _send_bytes(self, code, body, ctype):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "public, max-age=86400"); self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        if not self._head: self.wfile.write(body)
 
     def _send_file(self, path, ctype, cache, extra=None):
         """Serve a file with HTTP Range support (Safari / iOS <audio> need 206 + Content-Range + Accept-Ranges)."""
@@ -1795,7 +1803,23 @@ class H(BaseHTTPRequestHandler):
             self._json(200, dict(level=lvl, count=len(evs), summary=self.server.control.get_connectivity_summary(), events=evs))
             return
         if path in ("/", "/index.html"):
-            self._send(200, page(build(self.server.src, days, self.server.control), days, n, self._chime_ok(), self.server.control), "text/html; charset=utf-8")
+            self._send(200, overview_page(build(self.server.src, days, self.server.control), days, n, self._chime_ok(), self.server.control), "text/html; charset=utf-8")
+        elif path == "/fragment/overview":
+            self._send(200, overview_html(build(self.server.src, days, self.server.control), days, n, self.server.control), "text/html; charset=utf-8")
+        elif path in ("/diagnostics", "/diagnostics/"):
+            self._send(200, diagnostics_page(build(self.server.src, days, self.server.control), self.server.control, q.get("level", "basic")), "text/html; charset=utf-8")
+        elif path in ("/settings", "/settings/"):
+            self._send(200, settings_page(self._chime_ok(), self.server.control), "text/html; charset=utf-8")
+        elif path == "/manifest.webmanifest":
+            self._send(200, UI.manifest(), "application/manifest+json; charset=utf-8")
+        elif path == "/sw.js":
+            self._send(200, UI.SW_JS, "application/javascript; charset=utf-8")
+        elif path == "/icon.svg":
+            self._send(200, UI.ICON_SVG, "image/svg+xml; charset=utf-8")
+        elif path in ("/apple-touch-icon.png", "/apple-touch-icon-precomposed.png"):
+            self._send_bytes(200, UI.icon_png(180), "image/png")
+        elif path == "/icon-512.png":
+            self._send_bytes(200, UI.icon_png(512), "image/png")
         elif path == "/cam":
             self._send(200, CV.cam_page(CSS, esc, CAM.CAM_ROOT), "text/html; charset=utf-8")
         elif path == "/api/cam/events":
@@ -1846,8 +1870,13 @@ class H(BaseHTTPRequestHandler):
             self.send_response(204); self.send_header("Content-Length", "0"); self.send_header("Cache-Control", "max-age=86400"); self.end_headers()
         elif path == "/api/stream":
             self._stream()
-        elif path in ("/manage", "/manage/storage", "/api/manage/list", "/api/manage/trash", "/api/storage"):
+        elif path in ("/api/manage/list", "/api/manage/trash", "/api/storage"):
             self._manage_get(path)
+        elif path in ("/manage", "/manage/storage"):
+            if not self._manage_ok():
+                self._send(404, "not found\n", "text/plain")
+            else:
+                self._send(200, storage_page(path), "text/html; charset=utf-8")
         elif path == "/healthz":
             self._send(200, "ok\n", "text/plain")
         else:
@@ -2109,6 +2138,430 @@ def main():
     finally:
         srv.control.close()
         srv.server_close()
+
+
+
+# ---------------------------------------------------------------- Phase 1: 4-tab pages (總覽 / 影片 / 診斷 / 設定)
+PAGE_CSS = """
+.hero .badge{font-size:13px;padding:4px 11px}
+.hero .badge i{width:8px;height:8px}
+.strip{display:flex;align-items:stretch;gap:8px;margin:0 0 14px}
+.strip .dots{flex:1;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;min-width:0}
+.dot{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:10px 12px;min-width:0;display:flex;flex-direction:column;gap:4px;text-decoration:none;color:inherit}
+.dot .k{font-size:11.5px;letter-spacing:.3px}
+.dot .st{display:flex;align-items:center;gap:7px;font-size:15px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dot .st i{width:9px;height:9px;border-radius:50%;background:var(--mut);flex:none}
+.dot.on .st{color:var(--txt)}.dot.on .st i{background:var(--ok);box-shadow:0 0 0 3px color-mix(in srgb,var(--ok) 22%,transparent)}
+.dot.off .st{color:var(--bad)}.dot.off .st i{background:var(--bad)}
+.dot .x{font-size:11.5px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pbtn2{flex:none;min-width:76px;border-radius:16px;border:1px solid var(--line);background:var(--panel);color:var(--txt);font-size:13px;font-weight:600;cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;padding:8px 12px;touch-action:manipulation}
+.pbtn2 .gi{font-size:17px;line-height:1}
+.pbtn2.paused{border-color:color-mix(in srgb,var(--warn) 60%,transparent);color:var(--warn)}
+.live{background:var(--panel);border:1px solid var(--line);border-radius:20px;padding:18px 18px 16px;margin-bottom:14px}
+.live .lh{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.live .lh .k{font-size:12px}
+.live .big{font-size:40px;font-weight:700;letter-spacing:-1px;line-height:1.1;margin:6px 0 2px;font-variant-numeric:tabular-nums}
+.live .big small{font-size:16px;font-weight:500;color:var(--mut);letter-spacing:0;margin-left:4px}
+.live .idle{font-size:22px;font-weight:600;margin:6px 0 2px}
+.live .sub2{color:var(--mut);font-size:13px}
+.live .pbar{height:8px;border-radius:5px;margin:14px 0 6px}
+.live .tiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:14px;border-top:1px solid var(--line);padding-top:12px}
+.live .tiles .v{font-size:16px}
+.live .cur{margin-top:12px;font-size:12.5px;color:var(--mut);word-break:break-all}
+.live h2{display:none}
+.kpis{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+@media (min-width:720px){.kpis{grid-template-columns:repeat(4,minmax(0,1fr))}}
+.kpi{background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:14px 16px}
+.kpi .k{font-size:12px}
+.kpi .v{font-size:26px;font-weight:700;letter-spacing:-.5px;margin-top:4px;font-variant-numeric:tabular-nums}
+.kpi .v small{font-size:13px;font-weight:500;color:var(--mut);margin-left:3px}
+.kpi .x{font-size:12px;color:var(--mut);margin-top:2px}
+.sect{display:flex;align-items:baseline;justify-content:space-between;margin:26px 0 8px}
+.sect h2{margin:0}
+.sect a{color:var(--accent);text-decoration:none;font-size:13px}
+.jump{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:14px}
+.jump a{display:flex;align-items:center;justify-content:space-between;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:14px 16px;color:var(--txt);text-decoration:none;min-height:56px;font-weight:600}
+.jump a span.x{display:block;font-weight:400;color:var(--mut);font-size:12px;margin-top:2px}
+.jump a:after{content:'›';color:var(--mut);font-size:22px;line-height:1}
+.spark{display:flex;align-items:flex-end;gap:6px;height:72px;margin-top:6px}
+.spark div{flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:4px;height:100%;min-width:0}
+.spark i{display:block;width:100%;max-width:34px;border-radius:5px 5px 2px 2px;background:var(--accent);opacity:.85;min-height:2px}
+.spark small{font-size:10px;color:var(--mut);white-space:nowrap}
+.steps{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin:4px 0 2px}
+.step{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:10px 8px;text-align:center;min-width:0}
+.step .n{width:26px;height:26px;border-radius:50%;margin:0 auto 6px;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;background:var(--panel2);color:var(--mut)}
+.step.ok .n{background:color-mix(in srgb,var(--ok) 20%,transparent);color:var(--ok)}
+.step.bad{border-color:color-mix(in srgb,var(--bad) 60%,transparent)}.step.bad .n{background:color-mix(in srgb,var(--bad) 20%,transparent);color:var(--bad)}
+.step .l{font-size:11.5px;color:var(--txt);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.step .t{font-size:10.5px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.seg{display:inline-flex;padding:3px;border-radius:11px;background:var(--panel);border:1px solid var(--line);gap:2px}
+.seg a{color:var(--mut);text-decoration:none;padding:6px 14px;border-radius:8px;font-size:13px;font-weight:500;min-height:34px;display:inline-flex;align-items:center}
+.seg a.on{background:var(--panel2);color:var(--txt)}
+.banner-bad{background:color-mix(in srgb,var(--bad) 12%,var(--panel));border:1px solid color-mix(in srgb,var(--bad) 40%,transparent);border-radius:16px;padding:12px 16px;margin:12px 0}
+.banner-bad b{color:var(--bad)}
+.kv{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+@media (min-width:720px){.kv{grid-template-columns:repeat(4,minmax(0,1fr))}}
+.kv .panel{padding:12px 14px}
+.kv .v{font-size:16px}
+.setlist{background:var(--panel);border:1px solid var(--line);border-radius:18px;overflow:hidden}
+.setrow{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;border-bottom:1px solid var(--line);min-height:52px}
+.setrow:last-child{border-bottom:0}
+.setrow .lbl{font-size:15px}
+.setrow .lbl small{display:block;color:var(--mut);font-size:12px}
+.btn{appearance:none;border:1px solid var(--line);background:var(--panel2);color:var(--txt);border-radius:12px;padding:0 14px;min-height:40px;font-size:14px;font-weight:600;cursor:pointer;touch-action:manipulation;white-space:nowrap}
+.btn.primary{background:var(--accent2);border-color:var(--accent2);color:#fff}
+.btn.danger{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 45%,transparent);background:transparent}
+.btnrow{display:flex;gap:8px;flex-wrap:wrap}
+.pill{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600;padding:3px 10px;border-radius:999px;background:var(--panel2);color:var(--mut)}
+.pill.ok{color:var(--ok)}.pill.warn{color:var(--warn)}.pill.bad{color:var(--bad)}
+.storage .srow{font-size:14px}
+@media (max-width:420px){.dot{padding:9px 9px}.dot .st{font-size:14px}.pbtn2{min-width:64px;padding:8px 8px}.live .big{font-size:34px}.step .l{font-size:11px}}
+"""
+
+
+def _tri(v):
+    return "on" if v is True else ("off" if v is False else "")
+
+
+def _tri_txt(v, on="在線", off="離線"):
+    return on if v is True else (off if v is False else "未知")
+
+
+def status_strip(data, ctrl):
+    ds = ctrl.get_daemon_status() if ctrl is not None else {}
+    paused = bool(ctrl.get_pause().get("paused")) if ctrl is not None else False
+    pi = ds.get("connected") if ctrl is not None else None
+    if pi is None:
+        pi = data["online"]
+    ts = data["online"]
+    summ = ctrl.get_connectivity_summary() if ctrl is not None else {}
+    ms = (summ or {}).get("milestones") or {}
+    le = (summ or {}).get("last_error")
+    nas_t = (ms.get("nas_connected") or {}).get("ts_epoch")
+    err_t = (le or {}).get("ts_epoch")
+    if err_t and (le.get("failed_step") in ("nas_connected", "nas")) and (not nas_t or err_t > nas_t):
+        nas = False
+    elif nas_t or data["sessions"]:
+        nas = True
+    else:
+        nas = None
+    pi_x = ("回報 %s" % ago(ds["last_seen"])) if ds.get("last_seen") else ""
+    meta = data.get("ts_meta") or {}
+    ts_x = meta.get("hostname") or ""
+    ssid = ds.get("current_ssid")
+    nas_x = ssid if ssid else ""
+    cells = []
+    for label, val, extra, href in (("Pi", pi, pi_x, "/diagnostics"), ("Tailscale", ts, ts_x, "/diagnostics"),
+                                    ("NAS", nas, nas_x, "/diagnostics")):
+        cells.append("<a class='dot %s' href='%s'><span class='k'>%s</span><span class='st'><i></i>%s</span>%s</a>" % (
+            _tri(val), href, label, _tri_txt(val, "已連線" if label == "NAS" else "線上", "未連線" if label == "NAS" else "離線"),
+            ("<span class='x'>%s</span>" % esc(extra)) if extra else ""))
+    btn = ("<button type='button' class='pbtn2%s' id='pausebtn' data-paused='%d' onclick='ovTogglePause(this)'>"
+           "<span class='gi'>%s</span><span>%s</span></button>" % (
+               " paused" if paused else "", 1 if paused else 0, "▶" if paused else "❚❚", "恢復" if paused else "暫停"))
+    return "<div class='strip'><div class='dots'>%s</div>%s</div>" % ("".join(cells), btn if ctrl is not None else "")
+
+
+def live_card(v, data):
+    hm = lambda t: time.strftime("%H:%M", time.localtime(t)) if t else "-"
+    ss = data["sessions"]
+    last = ss[-1] if ss else None
+    if not v or v.get("state") == "done":
+        sub = ""
+        if last:
+            sub = "上次 %s · %s · %s" % (fmt_short(last["end"] or last["start"]), R.hb(last["bytes"]), speed_txt(last["speed"]))
+        chip = "<span class='pill ok'>閒置</span>" if v else "<span class='pill'>尚無紀錄</span>"
+        return ("<div class='live' id='livecard'><div class='lh'><span class='k'>傳輸</span>%s</div>"
+                "<div class='idle'>目前沒有上傳</div><div class='sub2'>%s</div></div>" % (chip, esc(sub)))
+    st = v["state"]
+    if st == "running":
+        chip = "<span class='pill' style='color:var(--accent)'>● 傳輸中</span>"
+        big = "<div class='big'>%.2f<small>MB/s</small></div>" % v["rate_MBps"]
+        sub = "平均 %s" % (("%.2f MB/s" % v["avg_MBps"]) if v["avg_MBps"] else "-")
+    elif st == "stalled":
+        chip = "<span class='pill warn'>停滯</span>"
+        big = "<div class='big'>0<small>MB/s</small></div>"
+        sub = "%s 起沒有新資料" % hm(v["last_data_at"])
+    else:
+        chip = "<span class='pill bad'>中斷</span>"
+        big = "<div class='big'>—</div>"
+        sub = "最後收到資料 %s" % hm(v["last_data_at"])
+    h = ["<div class='live' id='livecard'><div class='lh'><span class='k'>傳輸 · 本次開始 %s</span>%s</div>%s<div class='sub2'>%s</div>" % (
+        esc(hm(v["session_start"])), chip, big, esc(sub))]
+    if v["planned_files"] is not None:
+        cls = "bad" if st == "interrupted" else "run"
+        h.append("<div class='pbar %s'><i style='width:%.1f%%'></i></div><div class='sub2'>%.0f%% · 已傳 %s / %s</div>" % (
+            cls, v["pct_bytes"], v["pct_bytes"], esc(R.hb(v["done_bytes"])), esc(R.hb(v["planned_bytes"]))))
+        h.append("<div class='tiles'><div><div class='k'>預計</div><div class='v'>%d 個事件</div></div>"
+                 "<div><div class='k'>已完成</div><div class='v'>%d 個事件</div></div>"
+                 "<div><div class='k'>未完成</div><div class='v'>%d 個事件</div></div></div>" % (
+                     v["planned_events"], v["done_events"], v["remaining_events"]))
+    else:
+        h.append("<div class='tiles'><div><div class='k'>已傳完</div><div class='v'>%d 檔</div></div>"
+                 "<div><div class='k'>資料量</div><div class='v'>%s</div></div><div></div></div>" % (v["done_files"], esc(R.hb(v["done_bytes"]))))
+    cur = v.get("current")
+    if cur and st in ("running", "stalled"):
+        h.append("<div class='cur'>%s%s</div>" % (esc(cur["name"]), (" · %.0f%%" % cur["pct"]) if cur.get("pct") is not None else ""))
+    h.append("</div>")
+    return "".join(h)
+
+
+def _clip_counts():
+    try:
+        evs = CAM.list_events()
+    except Exception:
+        return None
+    today = time.strftime("%Y-%m-%d")
+    wk = time.time() - 7 * 86400
+    t_n = w_n = 0
+    t_b = w_b = 0
+    for e in evs:
+        b = e.get("segments") or 0
+        if time.strftime("%Y-%m-%d", time.localtime(e["start"])) == today:
+            t_n += 1; t_b += b
+        if e["start"] >= wk:
+            w_n += 1; w_b += b
+    return dict(today=t_n, week=w_n, today_b=t_b, week_b=w_b, total=len(evs))
+
+
+def overview_html(data, days, n, ctrl=None):
+    daily = data["daily"]
+    h = []
+    if data["error"]:
+        h.append('<div class="err">資料來源異常：%s</div>' % esc(data["error"]))
+    h.append(status_strip(data, ctrl))
+    h.append("<div id='livepanel'>%s</div>" % live_card(data.get("live"), data))
+    keys = list(daily.keys())
+    today = daily[keys[-1]] if keys else [0, 0, 0, 0, 0, 0]
+    wk = [0, 0, 0, 0]
+    for d in keys[-7:]:
+        t = daily[d]
+        wk = [wk[0] + t[0], wk[1] + t[1], wk[2] + t[2], wk[3] + t[3]]
+    cc = _clip_counts()
+    h.append("<div class='sect'><h2>摘要</h2><a href='/cam'>影片 ›</a></div><div class='kpis'>")
+    if cc:
+        h.append("<div class='kpi'><div class='k'>今日影片</div><div class='v'>%d<small>個事件</small></div><div class='x'>%s</div></div>" % (cc["today"], ("%d 段" % cc["today_b"]) if cc["today_b"] else "&nbsp;"))
+        h.append("<div class='kpi'><div class='k'>近 7 日影片</div><div class='v'>%d<small>個事件</small></div><div class='x'>%s</div></div>" % (cc["week"], ("%d 段" % cc["week_b"]) if cc["week_b"] else "&nbsp;"))
+    h.append("<div class='kpi'><div class='k'>今日上傳</div><div class='v'>%s</div><div class='x'>%d 次 · %d 檔</div></div>" % (esc(R.hb(today[3])), today[0], today[2]))
+    h.append("<div class='kpi'><div class='k'>近 7 日上傳</div><div class='v'>%s</div><div class='x'>%d 次 · %d 檔</div></div>" % (esc(R.hb(wk[3])), wk[0], wk[2]))
+    h.append("</div>")
+    last7 = keys[-7:]
+    mx = max([daily[d][3] for d in last7] + [1])
+    bars = "".join("<div><i style='height:%.0f%%' title='%s'></i><small>%s</small></div>" % (
+        100.0 * daily[d][3] / mx, esc(R.hb(daily[d][3])), d[5:].replace("-", "/")) for d in last7)
+    h.append("<div class='panel' style='padding:14px 16px;margin-top:10px'><div class='k'>近 7 日上傳量</div><div class='spark'>%s</div></div>" % bars)
+    h.append(fold_start("recentfold", "<span class='fold-title'>最近傳輸</span>", False)
+             + "<div class='panel wrap' style='padding:4px 6px'><table class='sess'><tr><th class='l'>時間</th><th>資料量</th><th>平均速度</th><th class='l'>狀態</th></tr>")
+    for s in reversed(data["sessions"][-n:]):
+        h.append("<tr><td class='l'>%s<div class='muted'>%s</div></td><td>%s<div class='muted'>%d 檔</div></td><td>%s</td><td class='l'>%s</td></tr>" % (
+            esc(fmt_short(s["start"])), esc(hd_zh(s["dur"])), esc(R.hb(s["bytes"])), s["files"], esc(speed_txt(s["speed"])), status_chip(s["status"])))
+    if not data["sessions"]:
+        h.append("<tr><td colspan='4' class='l muted'>尚無紀錄</td></tr>")
+    h.append("</table></div>" + FOLD_END)
+    h.append("<div class='jump'><a href='/cam'><span>影片<span class='x'>%s</span></span></a>"
+             "<a href='/diagnostics'><span>連線診斷<span class='x'>%s</span></span></a></div>" % (
+                 ("%d 個事件" % cc["total"]) if cc else "行車紀錄", _diag_hint(ctrl)))
+    return "".join(h)
+
+
+def _diag_hint(ctrl):
+    if ctrl is None:
+        return "連線紀錄"
+    s = ctrl.get_connectivity_summary()
+    le = s.get("last_error")
+    if le:
+        return "上次斷線：%s · %s" % (FAILED_STEP_ZH.get(le.get("failed_step") or "unknown", "未知步驟"), _fmt_ts_sec(le.get("ts_epoch")))
+    return "無斷線紀錄"
+
+
+OV_JS = """
+function ovTogglePause(b){
+  var paused=b.getAttribute('data-paused')==='1';
+  if(!paused&&!window.confirm('暫停上傳？下次 Pi 連線時也不會上傳，直到恢復。'))return;
+  b.disabled=true;
+  fetch('/web/control/pause',{method:'POST',headers:{'Content-Type':'application/json','X-TeslaUSB-UI':'1'},body:JSON.stringify({paused:!paused})})
+   .then(function(r){return r.json().then(function(d){return [r.ok,d]})})
+   .then(function(x){b.disabled=false; if(!x[0]){alert('失敗：'+(x[1].error||'unknown'));return}
+     var p=!!(x[1].pause&&x[1].pause.paused); b.setAttribute('data-paused',p?'1':'0'); b.classList.toggle('paused',p);
+     b.innerHTML="<span class='gi'>"+(p?'▶':'❚❚')+"</span><span>"+(p?'恢復':'暫停')+"</span>";})
+   .catch(function(e){b.disabled=false; alert('連線錯誤：'+e)});
+}
+"""
+
+HELP_OVERVIEW = (
+    "<h3>狀態</h3><p>Pi：Pi 上的 daemon 是否持續回報。Tailscale：由 Tailscale 自身狀態判斷 Pi 是否在線。NAS：Pi 最近一次是否成功連上 NAS。</p>"
+    "<h3>暫停 / 恢復</h3><p>暫停後，Pi 下次連線也不會上傳，直到按「恢復」。立即中斷與重啟在「設定 → 上傳控制」。</p>"
+    "<h3>傳輸</h3><p>速度與進度由 NAS 直接量測並即時推送；斷線時自動重連，備援每 3–10 秒輪詢。</p>"
+    "<h3>統計定義</h3><p>平均速度 = 上傳位元組 ÷ 實際傳資料的 rsync 連線時間；1 MB = 1048576 bytes。檔案數與資料量只算完整傳完的檔案。"
+    "事件 = 一個 SentryClips 或 SavedClips 事件資料夾。時間為台北時間。資料來源：%s。</p>"
+)
+
+
+def overview_page(data, days, n, local=False, ctrl=None):
+    stamp = "<span class='pulse' id='pulse'></span><span id='stamp'>更新於 %s</span>" % esc(time.strftime("%H:%M:%S"))
+    doc = ("<!doctype html><html lang='zh-Hant'><head><meta charset='utf-8'>"
+           "<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'><meta name='color-scheme' content='dark'>"
+           "<title>TeslaUSB 監控</title><style>%s</style></head><body><main>"
+           "<header class='top'></header>"
+           "<div id='live' data-src='/fragment/overview'>%s</div>"
+           "</main><script>%s</script></body></html>") % (
+        CSS + MG.STORAGE_CSS + CONTROL_CSS + PAGE_CSS, overview_html(data, days, n, ctrl), JS + CONTROL_JS + OV_JS)
+    return UI.decorate(doc, "home", "總覽", HELP_OVERVIEW % esc(data["origin"]), subtitle_html=stamp)
+
+
+
+def _ago_sec(t):
+    return ago(t) if t else "尚無紀錄"
+
+
+def diagnostics_html(data, ctrl, level="basic"):
+    lvl = "advanced" if level == "advanced" else "basic"
+    h = []
+    ds = ctrl.get_daemon_status() if ctrl is not None else {}
+    summ = ctrl.get_connectivity_summary() if ctrl is not None else {}
+    ms = summ.get("milestones") or {}
+    le = summ.get("last_error")
+    failed = (le or {}).get("failed_step")
+    order = [("ssid_scan", "掃描 SSID"), ("ssid_connected", "連上 Wi-Fi"), ("tailscale_connected", "連上 Tailscale"), ("nas_connected", "連上 NAS")]
+    steps = []
+    for key, label in order:
+        m = ms.get(key) or {}
+        steps.append([key, label, m.get("ts_epoch"), m, "ok" if m.get("ts_epoch") else ""])
+    nas_t = (ms.get("nas_connected") or {}).get("ts_epoch") or 0
+    if le and (le.get("ts_epoch") or 0) >= nas_t:
+        for s in steps:
+            if s[0] == failed:
+                s[4] = "bad"
+    h.append("<div class='sect'><h2>最近連線流程</h2></div><div class='steps'>")
+    for i, s in enumerate(steps):
+        extra = ""
+        if s[3].get("rssi_dbm") is not None and s[0] in ("ssid_scan", "ssid_connected"):
+            extra = "%d dBm" % int(s[3]["rssi_dbm"])
+        elif s[2]:
+            extra = _fmt_ts_sec(s[2])[6:]
+        h.append("<div class='step %s'><div class='n'>%s</div><div class='l'>%s</div><div class='t'>%s</div></div>" % (
+            s[4], "✕" if s[4] == "bad" else str(i + 1), s[1], esc(extra or "—")))
+    h.append("</div>")
+    if le:
+        fstep = FAILED_STEP_ZH.get(failed or "unknown", failed or "未知步驟")
+        parts = [_fmt_ts_sec(le.get("ts_epoch"))]
+        if le.get("ssid"):
+            parts.append(str(le["ssid"]))
+        if le.get("rssi_dbm") is not None:
+            parts.append("%d dBm" % int(le["rssi_dbm"]))
+        if le.get("error"):
+            parts.append(str(le["error"]))
+        h.append("<div class='banner-bad'><b>上次斷線步驟：%s</b><div class='muted'>%s</div></div>" % (esc(fstep), esc(" · ".join(parts))))
+
+    meta = data.get("ts_meta") or {}
+    on = data["online"]
+    rows = [
+        ("Pi daemon", _tri_txt(ds.get("connected")) if ctrl is not None else "-"),
+        ("Tailscale", _tri_txt(on)),
+        ("Wi-Fi", ds.get("current_ssid") or "-"),
+        ("訊號", ("%s dBm" % ds["signal_dbm"]) if ds.get("signal_dbm") is not None else "-"),
+        ("最後回報", _ago_sec(ds.get("last_seen"))),
+        ("主機名稱", meta.get("hostname") or ds.get("tailscale_hostname") or "-"),
+        ("Tailscale 狀態", meta.get("state") or ds.get("tailscale_state") or "-"),
+        ("DERP", meta.get("derp") or ds.get("tailscale_derp") or "-"),
+    ]
+    h.append("<div class='sect'><h2>Pi 連線</h2></div><div class='kv'>")
+    for k, v in rows:
+        h.append("<div class='panel'><div class='k'>%s</div><div class='v'>%s</div></div>" % (esc(k), esc(v)))
+    h.append("</div>")
+
+    counts = summ.get("counts") or {}
+    h.append("<div class='sect'><h2>連線紀錄</h2><div class='seg'>"
+             "<a href='/diagnostics?level=basic'%s>基本（%d）</a><a href='/diagnostics?level=advanced'%s>進階（%d）</a></div></div>" % (
+                 " class='on'" if lvl == "basic" else "", counts.get("basic", 0),
+                 " class='on'" if lvl == "advanced" else "", counts.get("total", 0)))
+    log = conn_log_html(ctrl, conn_level=lvl) if ctrl is not None else ""
+    log = re.sub(r"<div class='ctrl-head'.*?</div></div>", "", log, count=1, flags=re.S)
+    h.append(log or "<div class='panel muted'>尚無紀錄</div>")
+
+    w = wifi_html(data, True, ctrl=None, conn_level=lvl)
+    w = re.sub(r"^<details[^>]*><summary>.*?</summary><div class='fold-body'><div class='fold-inner'>", "", w, flags=re.S)
+    if w.endswith(FOLD_END):
+        w = w[: -len(FOLD_END)]
+    w = re.sub(r"<p class='muted'>.*?</p>", "", w, flags=re.S)
+    h.append("<div class='sect'><h2>Wi-Fi 訊號紀錄</h2></div>" + w)
+    return "".join(h)
+
+
+HELP_DIAG = ("<h3>5 步驟</h3><ol><li>掃描 SSID（含訊號強度）</li><li>連上 Wi-Fi</li><li>連上 Tailscale</li><li>連上 NAS</li><li>錯誤：標示失敗的步驟</li></ol>"
+             "<p><b>基本</b>只列出主要步驟；<b>進階</b>另外包含訊號更新、掃描明細、重試等完整明細。</p>"
+             "<h3>Wi-Fi 訊號紀錄</h3><p>Pi 每 15 秒檢查一次 Wi-Fi，SSID 或 NAS 連線狀態改變時記一筆，平常每 5 分鐘記一次；紀錄在 Pi 下次連上 NAS 時帶回。時間是 Pi 的時鐘。</p>")
+
+
+def diagnostics_page(data, ctrl, level="basic"):
+    doc = ("<!doctype html><html lang='zh-Hant'><head><meta charset='utf-8'>"
+           "<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'><meta name='color-scheme' content='dark'>"
+           "<title>診斷 · TeslaUSB</title><style>%s</style></head><body><main><header class='top'></header>%s"
+           "</main><script>%s</script></body></html>") % (
+        CSS + MG.STORAGE_CSS + CONTROL_CSS + PAGE_CSS, diagnostics_html(data, ctrl, level), CONTROL_JS)
+    return UI.decorate(doc, "diag", "診斷", HELP_DIAG)
+
+
+def upload_control_html(ctrl):
+    if ctrl is None:
+        return ""
+    d = ctrl.get_daemon_status()
+    p = ctrl.get_pause()
+    cmds = ctrl.list_commands(limit=12)
+    excls = ctrl.list_excludes()
+    paused = bool(p.get("paused"))
+    h = ["<div class='sect'><h2>上傳控制</h2><span class='pill %s'>%s</span></div>" % ("warn" if paused else "ok", "已暫停" if paused else "允許上傳")]
+    h.append("<div class='setlist'><div class='setrow'><div class='lbl'>上傳<small>Pi Daemon %s</small></div>"
+             "<button type='button' class='btn %s' onclick=\"ctrlSetPause(%s,false,false)\">%s</button></div>"
+             "<div class='setrow'><div class='lbl'>立即動作</div><div class='btnrow'>"
+             "<button type='button' class='btn danger' onclick='ctrlSetPause(true,true,false)'>立即中斷</button>"
+             "<button type='button' class='btn' onclick='ctrlSetPause(false,false,true)'>立即重啟</button></div></div></div>"
+             "<div class='ctrl-msg' id='ctrl-msg'></div>" % (
+                 "在線" if d.get("connected") else "離線",
+                 "primary" if paused else "", "false" if paused else "true", "恢復上傳" if paused else "暫停上傳"))
+    rows = "".join("<tr><td><code>%s</code></td><td>%s</td><td><button class='cbtn sm' onclick=\"ctrlRemoveExclude('%s','%s')\">移除</button></td></tr>" % (
+        esc(e["key"]), esc(e.get("reason") or ("含 Pi 實刪" if e.get("delete_from_pi") else "僅排除")), esc(e["category"]), esc(e["event_id"])) for e in excls)
+    h.append(fold_start("f-excl", "<span>排除上傳清單（%d）</span>" % len(excls), False)
+             + ("<div class='panel wrap' style='padding:4px 6px'><table class='ctrl-list'>%s</table></div>" % rows if rows else "<div class='panel muted'>目前沒有排除上傳的事件</div>") + FOLD_END)
+    crows = "".join("<tr><td><code>%s</code></td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
+        esc(c["id"][:8]), esc(c["type"]), esc(c["status"]), esc(fmt_short(c["created_at"]))) for c in cmds)
+    h.append(fold_start("f-cmds", "<span>最近指令（待處理 %d）</span>" % ctrl.pending_command_count(), False)
+             + ("<div class='panel wrap' style='padding:4px 6px'><table class='ctrl-list'><tr><th>ID</th><th>指令</th><th>狀態</th><th>時間</th></tr>%s</table></div>" % crows if crows else "<div class='panel muted'>尚無指令紀錄</div>") + FOLD_END)
+    return "".join(h)
+
+
+HELP_SETTINGS = ("<h3>上傳控制</h3><p>「暫停上傳」會讓 Pi 下次連線也不上傳，直到恢復。「立即中斷」停止目前的上傳；「立即重啟」解除暫停並要求 Pi 重新開始。</p>"
+                 "<p>排除清單中的事件不會再被上傳；移除後下次連線會重新上傳。</p>"
+                 "<h3>鎖車音效</h3><p>點圓形按鈕試聽，再按「套用」。Pi 會在下次連上 NAS 時下載，存檔結束後安裝。</p>"
+                 "<p>把 .wav 檔放進 NAS 的 TeslaLockChimes 資料夾即可。Tesla 需要 PCM 16-bit WAV、≤ 1 MB、≤ 約 5 秒；mp3 / m4a / ogg / flac 可用「轉檔並套用」。車內設定：玩具箱 → Boombox → 鎖車音效 → USB。</p>"
+                 "<h3>儲存空間</h3><p>顯示 NAS 上 TeslaCam 各資料夾的佔用容量與剩餘空間。刪除／垃圾桶功能目前暫停開放。</p>")
+
+
+def settings_page(local, ctrl):
+    chime = chime_section(local)
+    chime = re.sub(r"<h2>鎖車音效 <small>.*?</small></h2>", "<div class='sect'><h2>鎖車音效</h2></div>", chime)
+    chime = chime.replace("<h2>鎖車音效</h2>", "<div class='sect'><h2>鎖車音效</h2></div>")
+    chime = re.sub(r"<p class='muted'>把 \.wav 檔.*?</p>", "", chime, flags=re.S)
+    storage = MG.storage_panel(CFG.state_dir()) if local else ""
+    storage = storage.replace("<h2>儲存空間 <small>目前佔用容量</small></h2>", "<div class='sect'><h2>儲存空間</h2><a href='/manage/storage'>明細 ›</a></div>")
+    doc = ("<!doctype html><html lang='zh-Hant'><head><meta charset='utf-8'>"
+           "<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'><meta name='color-scheme' content='dark'>"
+           "<title>設定 · TeslaUSB</title><style>%s</style></head><body><main><header class='top'></header>%s%s%s"
+           "</main><script>%s</script></body></html>") % (
+        CSS + MG.STORAGE_CSS + CONTROL_CSS + PAGE_CSS, upload_control_html(ctrl), chime, storage, JS + CONTROL_JS)
+    return UI.decorate(doc, "settings", "設定", HELP_SETTINGS)
+
+
+def storage_page(path):
+    base = CFG.state_dir()
+    body = MG.storage_panel(base, False).replace("<h2>儲存空間 <small>目前佔用容量</small></h2>", "<div class='sect'><h2>儲存空間</h2></div>")
+    note = "<div class='panel muted' style='margin-top:12px;padding:14px 16px'>刪除與垃圾桶功能目前暫停開放。</div>"
+    doc = ("<!doctype html><html lang='zh-Hant'><head><meta charset='utf-8'>"
+           "<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'><meta name='color-scheme' content='dark'>"
+           "<title>儲存空間 · TeslaUSB</title><style>%s</style></head><body><main><header class='top'></header>%s%s"
+           "</main></body></html>") % (CSS + MG.STORAGE_CSS + PAGE_CSS, body, note)
+    return UI.decorate(doc, "clips" if path == "/manage" else "settings", "儲存空間",
+                       "<p>顯示 NAS 上 TeslaCam 各資料夾的佔用容量與剩餘空間。</p>")
 
 
 if __name__ == "__main__":

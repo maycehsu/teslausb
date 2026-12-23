@@ -167,7 +167,7 @@ function buildPlayer(ev){
   h+='<div class="stage"><div class="cams" id="cams">';
   cams.forEach(function(c){h+='<div class="cam'+(c==='front'?' big':'')+'" data-cam="'+c+'"><video muted playsinline webkit-playsinline preload="auto" disablepictureinpicture></video><span class="cl">'+CAMZH[c]+'</span><span class="na">此段沒有這個鏡頭</span><span class="wait"></span></div>'});
   h+='</div><div class="clock" id="clock">--</div><div class="hud" id="hud" hidden></div></div>';
-  h+='<div class="muted" style="margin-top:10px">點任一鏡頭可放大；所有鏡頭依同一時鐘同步播放。下載目前這一段：</div><div class="dls" id="dls"></div>';
+  h+='<div class="muted" style="margin-top:10px">下載這一段：</div><div class="dls" id="dls"></div>';
   h+='<div id="exp" class="panel" style="margin-top:14px;display:none"></div>';
   app.innerHTML=h;
   expStatus(ev.id);
@@ -382,12 +382,45 @@ route();
 """
 
 
+CAM_SHELL_CSS = """
+.cambar{display:flex;align-items:center;gap:12px;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:10px 14px;margin:0 0 12px;min-height:52px}
+.cambar .sb{flex:1;min-width:0}
+.cambar .sb .row{display:flex;justify-content:space-between;gap:8px;font-size:13px}
+.cambar .sb .row b{font-variant-numeric:tabular-nums}
+.cambar .sbar{height:6px;border-radius:3px;background:var(--panel2);overflow:hidden;margin-top:6px}.cambar .sbar i{display:block;height:100%;background:var(--accent)}
+.cambar a{color:var(--accent);text-decoration:none;font-size:13px;white-space:nowrap;min-height:44px;display:inline-flex;align-items:center}
+"""
+
+
+def _storage_bar():
+    try:
+        import manage as MG
+        s = MG.storage(None)
+    except Exception:
+        return ""
+    v = s.get("volume")
+    tc = s["teslacam"]
+    if v and v.get("total"):
+        pct = 100.0 * v["used"] / v["total"]
+        right = "剩餘 %s" % MG.hb(v["free"])
+    else:
+        pct, right = 0, ""
+    return ("<div class='cambar'><div class='sb'><div class='row'><span>TeslaCam <b>%s</b></span><span class='muted'>%s</span></div>"
+            "<div class='sbar'><i style='width:%.1f%%'></i></div></div><a href='/manage'>儲存空間 ›</a></div>" % (MG.hb(tc["bytes"]), right, pct))
+
+
 def cam_page(css, esc, root, origin_note=""):
-    return ("<!doctype html><html lang='zh-Hant'><head><meta charset='utf-8'>"
-            "<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'><meta name='color-scheme' content='dark light'>"
+    import ui_shell as UI
+    doc = ("<!doctype html><html lang='zh-Hant'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'><meta name='color-scheme' content='dark'>"
             "<meta name='theme-color' content='#0b0f14'><title>行車紀錄 · TeslaUSB</title><style>" + css + CAM_CSS + "</style></head><body><main>"
             "<header class='top'><div><h1>🎥 行車紀錄</h1><div class='sub'>直接讀取 NAS 上的影片，不需要上傳 · 多鏡頭同步播放</div></div>"
             "<nav class='nav'><a href='/'>監控</a><a class='on' href='/cam'>行車紀錄</a></nav></header>"
+            + _storage_bar() +
             "<div id='camapp'></div>"
             "<footer>影片資料夾：" + esc(root) + "（唯讀）。時間為台北時間；鏡頭時間以檔名為準，各段長度讀自 MP4。" + origin_note + "</footer>"
             "</main><script>" + CAM_JS + "</script></body></html>")
+    return UI.decorate(doc, "clips", "影片",
+                       "<p>直接讀取 NAS 上的影片，不需要上傳。點任一鏡頭可放大；所有鏡頭依同一時鐘同步播放。</p>"
+                       "<p>刪除與垃圾桶功能目前暫停開放；儲存空間可在「儲存空間」頁查看。</p>",
+                       extra_css=CAM_SHELL_CSS)
