@@ -23,7 +23,7 @@ def parse(text):
             t = int(datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").timestamp())
         except (ValueError, OverflowError):
             continue
-        rows.append(dict(t=t, ts=m.group(1), ev=m.group(2), ssid=m.group(3),
+        rows.append(dict(t=t, seq=len(rows), ts=m.group(1), ev=m.group(2), ssid=m.group(3),
                          sig=None if m.group(4) == "-" else int(m.group(4)),
                          freq=None if m.group(5) == "-" else int(m.group(5)),
                          nas=m.group(6), rs=m.group(7)))

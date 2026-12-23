@@ -48,6 +48,7 @@ import control as CTRL
 import api_v1 as API1
 import ui_shell as UI
 import conn_sessions as CS
+import wifi_summary as WS
 
 NAS_BASE = CFG.state_dir()
 PI = CFG.pi_ip()
@@ -2505,11 +2506,10 @@ def diagnostics_html(data, ctrl, level="basic"):
     log = re.sub(r"<div class='ctrl-head'.*?</div></div>", "", log, count=1, flags=re.S)
     h.append(log or "<div class='panel muted'>尚無紀錄</div>")
 
-    w = wifi_html(data, True, ctrl=None, conn_level=lvl)
-    w = re.sub(r"^<details[^>]*><summary>.*?</summary><div class='fold-body'><div class='fold-inner'>", "", w, flags=re.S)
-    if w.endswith(FOLD_END):
-        w = w[: -len(FOLD_END)]
-    w = re.sub(r"<p class='muted'>.*?</p>", "", w, flags=re.S)
+    try:
+        w = wifi_entries_html(wifi_entries_for(data, ctrl))
+    except Exception as e:
+        w = "<div class='panel muted'>Wi-Fi 紀錄讀取失敗：%s</div>" % esc(e)
     h.append("<div class='sect'><h2>Wi-Fi 訊號紀錄</h2></div>" + w)
     return "".join(h)
 
@@ -2518,7 +2518,7 @@ HELP_DIAG = ("<h3>5 步驟</h3><ol><li>掃描 SSID（含訊號強度）</li><li>
              "<p><b>基本</b>只列出主要步驟；<b>進階</b>另外包含訊號更新、掃描明細、重試等完整明細。</p>"
              "<h3>連線階段（基本）</h3><p>每次 Pi 連線算一個階段。新階段從斷線、休眠或超過 5 分鐘沒有活動後的下一次連線開始。卡片顯示時間、結束原因、Wi-Fi → Tailscale → NAS 三階段結果與傳輸摘要；點卡片展開事件時間軸。</p>"
              "<p>結束原因：<b>連線中</b>目前仍連線；<b>同步完成</b>正常結束且有傳檔；<b>無檔案待傳</b>正常結束且沒有檔案；<b>Wi-Fi 斷線（車子移動）</b>Pi 仍開著但 Wi-Fi 斷了；<b>Tailscale 問題</b>／<b>NAS 問題</b>該階段失敗或中途斷線；<b>Pi 休眠／斷電</b>車子休眠或斷電；<b>傳輸中斷</b>上傳途中中斷且沒有更明確的原因。</p>"
-             "<h3>Wi-Fi 訊號紀錄</h3><p>Pi 每 15 秒檢查一次 Wi-Fi，SSID 或 NAS 連線狀態改變時記一筆，平常每 5 分鐘記一次；紀錄在 Pi 下次連上 NAS 時帶回。時間是 Pi 的時鐘。</p>")
+             "<h3>Wi-Fi 訊號紀錄</h3><p>只列出三種：<b>連上區間</b>（連上某個 Wi-Fi 的起訖時間、時長與訊號）、<b>掃到設定 SSID</b>（掃到已設定的 Wi-Fi）、<b>掃到但連不上</b>（掃到已設定的 Wi-Fi 但沒有連上）。沒有掃到已設定 Wi-Fi 的掃描不列出。設定的 SSID 預設為 Pi 曾經連上的 SSID，也可用伺服器環境變數 CONFIGURED_SSIDS 指定。</p><p>連線階段與 Wi-Fi 紀錄預設只顯示最近 5 筆，其餘在「顯示更早的紀錄」展開。</p><p>Pi 每 15 秒檢查一次 Wi-Fi，SSID 或 NAS 連線狀態改變時記一筆，平常每 5 分鐘記一次；紀錄在 Pi 下次連上 NAS 時帶回。時間是 Pi 的時鐘。</p>")
 
 
 def diagnostics_page(data, ctrl, level="basic"):
@@ -2526,7 +2526,7 @@ def diagnostics_page(data, ctrl, level="basic"):
            "<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'><meta name='color-scheme' content='dark'>"
            "<title>診斷 · TeslaUSB</title><style>%s</style></head><body><main><header class='top'></header>%s"
            "</main><script>%s</script></body></html>") % (
-        CSS + MG.STORAGE_CSS + CONTROL_CSS + PAGE_CSS + LOG_CSS + SESSION_CSS, diagnostics_html(data, ctrl, level), CONTROL_JS)
+        CSS + MG.STORAGE_CSS + CONTROL_CSS + PAGE_CSS + LOG_CSS + SESSION_CSS + MORE_FOLD_CSS, diagnostics_html(data, ctrl, level), CONTROL_JS)
     return UI.decorate(doc, "diag", "診斷", HELP_DIAG)
 
 
@@ -2789,7 +2789,8 @@ def _stage(status, name):
 def session_cards_html(sessions):
     if not sessions:
         return "<div class='panel muted' style='padding:14px 16px'>尚無連線階段</div>"
-    h = ["<div class='scards' id='connlog-panel'>"]
+    cards = []
+    h = []
     for s in sessions:
         w = s["wifi"]
         wname = w.get("ssid") or "Wi-Fi"
@@ -2820,8 +2821,96 @@ def session_cards_html(sessions):
                      " live" if s.get("ongoing") else "", esc(_sess_range(s)), esc(s.get("end_reason_kind") or "off"),
                      esc(s.get("end_reason") or ""), pipe, esc(s["transfer"]["summary"]),
                      "".join(tl) or "<div class='muted'>無事件</div>"))
-    h.append("</div>")
-    return "".join(h)
+        cards.append(h.pop())
+    return "<div id='connlog-panel'>" + fold_older(cards, "scards") + "</div>"
+
+
+# ---------------------------------------------------------------- latest-5 fold + simplified Wi-Fi history
+MORE_FOLD_CSS = """
+.more-fold{margin-top:10px}
+.more-fold>summary{list-style:none;cursor:pointer;text-align:center;font-size:13px;color:var(--mut);padding:11px 12px;border:1px solid var(--line);border-radius:14px;background:var(--panel);min-height:44px;display:flex;align-items:center;justify-content:center;gap:6px}
+.more-fold>summary::-webkit-details-marker{display:none}
+.more-fold>summary:after{content:'\2304'}
+.more-fold[open]>summary:after{transform:rotate(180deg)}
+.more-fold>.scards,.more-fold>.wlist{margin-top:10px}
+.wlist{background:var(--panel);border:1px solid var(--line);border-radius:18px;overflow:hidden}
+.wrow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:center;padding:11px 14px;border-bottom:1px solid var(--line)}
+.wrow:last-child{border-bottom:0}
+.wrow .wm{font-size:14.5px;font-weight:500;display:flex;align-items:center;gap:8px;min-width:0}
+.wrow .wm i{width:8px;height:8px;border-radius:50%;background:var(--mut);flex:none}
+.wrow.ok .wm i{background:var(--ok)}
+.wrow.bad .wm i{background:var(--bad)}
+.wrow .wm span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wrow .ws{font-size:12.5px;color:var(--mut);margin-top:3px;font-variant-numeric:tabular-nums}
+.wrow .wk{font-size:12px;color:var(--mut);white-space:nowrap}
+.wrow.bad .wk{color:var(--bad)}
+"""
+SHOW_FIRST = 5
+
+
+def fold_older(items_html, cls, total_label="顯示更早的紀錄"):
+    """items_html: newest-first list of rendered rows. First SHOW_FIRST visible, rest in a <details>."""
+    head = "".join(items_html[:SHOW_FIRST])
+    rest = items_html[SHOW_FIRST:]
+    out = "<div class='%s'>%s</div>" % (cls, head)
+    if rest:
+        out += ("<details class='more-fold'><summary>%s（共 %d 筆）</summary><div class='%s'>%s</div></details>"
+                % (esc(total_label), len(rest), cls, "".join(rest)))
+    return out
+
+
+def _hm(t):
+    return time.strftime("%H:%M", time.localtime(t))
+
+
+def _md_hm(t):
+    return time.strftime("%m/%d %H:%M", time.localtime(t))
+
+
+def wifi_entries_for(data, ctrl):
+    events = ctrl.list_connectivity_events(level="all", limit=500) if ctrl is not None else []
+    dc = None
+    if ctrl is not None:
+        try:
+            dc = bool(ctrl.get_daemon_status().get("connected"))
+        except Exception:
+            dc = None
+    return WS.build_wifi_entries((data or {}).get("wifi") or [], events, daemon_connected=dc)
+
+
+def wifi_entries_html(entries):
+    if not entries:
+        return "<div class='panel muted' style='padding:14px 16px'>尚無 Wi-Fi 紀錄</div>"
+    rows = []
+    for e in entries:
+        ssid = esc(e.get("ssid") or "")
+        if e["kind"] == "connected":
+            a = e["start_ts"]
+            if e.get("ongoing"):
+                rng = "%s – 現在" % _md_hm(a)
+            else:
+                b = e.get("end_ts") or e["last_ts"]
+                same = time.localtime(a)[:3] == time.localtime(b)[:3]
+                rng = "%s – %s" % (_md_hm(a), _hm(b) if same else _md_hm(b))
+            parts = [rng, _dur_zh(e.get("duration_sec"))]
+            if e.get("rssi_avg") is not None:
+                if e.get("rssi_min") != e.get("rssi_max"):
+                    parts.append("%d dBm（%d ～ %d）" % (e["rssi_avg"], e["rssi_min"], e["rssi_max"]))
+                else:
+                    parts.append("%d dBm" % e["rssi_avg"])
+            rows.append("<div class='wrow ok'><div><div class='wm'><i></i><span>%s</span></div><div class='ws'>%s</div></div>"
+                        "<span class='wk'>連上區間</span></div>" % (ssid, esc(" · ".join(parts))))
+        else:
+            parts = [_md_hm(e["start_ts"])]
+            if e.get("rssi_avg") is not None:
+                parts.append("%d dBm" % e["rssi_avg"])
+            bad = e["kind"] == "scan_fail"
+            if bad:
+                parts.append("掃到但連不上")
+            rows.append("<div class='wrow %s'><div><div class='wm'><i></i><span>%s</span></div><div class='ws'>%s</div></div>"
+                        "<span class='wk'>%s</span></div>" % ("bad" if bad else "", ssid, esc(" · ".join(parts)),
+                                                             "掃到但連不上" if bad else "掃到設定 SSID"))
+    return "<div id='wifi-entries'>" + fold_older(rows, "wlist") + "</div>"
 
 if __name__ == "__main__":
     main()
