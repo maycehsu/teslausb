@@ -40,6 +40,9 @@ export ARCHIVE_RECENTCLIPS=false
 export SENTRY_CASE=2
 export TESLA_BLE_VIN=<your VIN>      # keep private
 ```
+Optional: to keep an already paired BLE key across a re-flash, put it on bootfs (next to `teslausb_setup_variables.conf`) as
+`ble_key_private.pem` (plus optionally `ble_key_public.pem`). First-boot setup installs it into `/root/.ble/` (private key 0600)
+and deletes the bootfs copies; it never replaces an existing `/root/.ble/key_private.pem`.
 Wi-Fi passwords, the VIN, SSH/BLE keys and the NAS address belong in your own config only; never commit them.
 
 ## What was modified on the Pi relative to upstream (v5.2 / main-dev, image 2025-02-03)

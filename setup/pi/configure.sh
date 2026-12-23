@@ -252,6 +252,76 @@ function check_tessie_api () {
   fi
 }
 
+# Optional test/chroot prefix (unset on a real Pi, so paths are unchanged).
+ROOT="${TESLAUSB_ROOT:-}"
+
+# Zero-touch first boot: if a Tesla BLE private key was dropped onto the FAT32
+# boot partition (bootfs) as "ble_key_private.pem" (optionally with
+# "ble_key_public.pem" next to it), install it into /root/.ble so the car does
+# not need to be re-paired, then delete the plain copies from bootfs.
+function import_preplaced_ble_key () {
+  local ble_dir="${ROOT}/root/.ble"
+  local src=""
+  local cand
+  for cand in "${ROOT}/boot/firmware/ble_key_private.pem" "${ROOT}/boot/ble_key_private.pem" "${ROOT}/teslausb/ble_key_private.pem"
+  do
+    if [ -s "$cand" ]
+    then
+      src="$cand"
+      break
+    fi
+  done
+  [ -n "$src" ] || return 0
+
+  if [ -s "${ble_dir}/key_private.pem" ]
+  then
+    log_progress "WARNING: pre-placed BLE key ${src} found on bootfs, but ${ble_dir}/key_private.pem already exists; keeping the existing key and leaving bootfs unchanged"
+    return 0
+  fi
+
+  mkdir -p "$ble_dir"
+  cp "$src" "${ble_dir}/key_private.pem"
+  chmod 600 "${ble_dir}/key_private.pem"
+  if [ "$(id -u)" = 0 ]
+  then
+    chown root:root "${ble_dir}/key_private.pem"
+  fi
+
+  local src_pub="${src%/*}/ble_key_public.pem"
+  if [ -s "$src_pub" ]
+  then
+    cp "$src_pub" "${ble_dir}/key_public.pem"
+  elif command -v openssl >/dev/null 2>&1
+  then
+    # Derive the public key so the key check below does not regenerate (and overwrite) the imported private key.
+    openssl ec -in "${ble_dir}/key_private.pem" -pubout -out "${ble_dir}/key_public.pem" 2>/dev/null \
+      || openssl pkey -in "${ble_dir}/key_private.pem" -pubout -out "${ble_dir}/key_public.pem" 2>/dev/null \
+      || true
+  fi
+
+  if [ ! -s "${ble_dir}/key_public.pem" ]
+  then
+    rm -f "${ble_dir}/key_public.pem" "${ble_dir}/key_private.pem"
+    log_progress "WARNING: could not install public key for pre-placed BLE key ${src}; leaving it on bootfs"
+    return 0
+  fi
+  chmod 644 "${ble_dir}/key_public.pem"
+  if [ "$(id -u)" = 0 ]
+  then
+    chown root:root "${ble_dir}/key_public.pem"
+  fi
+  log_progress "Imported pre-placed BLE key from bootfs (${src})"
+
+  # Never leave a plain private key on the unprotected FAT32 boot partition.
+  rm -f "$src" "$src_pub"
+  if [ -e "$src" ]
+  then
+    log_progress "WARNING: could not remove ${src} from boot partition; delete it manually"
+  else
+    log_progress "Removed pre-placed BLE key ${src} from boot partition"
+  fi
+}
+
 function check_and_configure_tesla_ble () {
   local install_path="$1"
   if [[ ( -n "${TESLA_BLE_VIN:+x}" ) ]]
@@ -287,15 +357,16 @@ function check_and_configure_tesla_ble () {
     install_tesla_ble_packages "$install_path"
 
     local pairing_needed=true
-    mkdir -p /root/.ble
-    if [ ! -f /root/.ble/key_public.pem ] || [ ! -f /root/.ble/key_private.pem ]
+    mkdir -p "${ROOT}/root/.ble"
+    import_preplaced_ble_key
+    if [ ! -f "${ROOT}/root/.ble/key_public.pem" ] || [ ! -f "${ROOT}/root/.ble/key_private.pem" ]
     then
-      "$install_path/tesla-keygen" -key-file /root/.ble/key_private.pem -output /root/.ble/key_public.pem create
-      chmod 600 /root/.ble/key_private.pem
-      chmod 644 /root/.ble/key_public.pem
+      "$install_path/tesla-keygen" -key-file "${ROOT}/root/.ble/key_private.pem" -output "${ROOT}/root/.ble/key_public.pem" create
+      chmod 600 "${ROOT}/root/.ble/key_private.pem"
+      chmod 644 "${ROOT}/root/.ble/key_public.pem"
       log_progress "Generated keys for Tesla BLE interface."
     elif "$install_path/tesla-control" -ble -vin "${TESLA_BLE_VIN^^}" body-controller-state; then
-      if "$install_path/tesla-control" -ble -vin "${TESLA_BLE_VIN^^}" session-info /root/.ble/key_private.pem infotainment; then
+      if "$install_path/tesla-control" -ble -vin "${TESLA_BLE_VIN^^}" session-info "${ROOT}/root/.ble/key_private.pem" infotainment; then
         log_progress "Tesla BLE keys exist and are paired."
         pairing_needed=false
       else

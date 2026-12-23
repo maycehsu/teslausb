@@ -417,6 +417,13 @@ export CAM_SIZE=40G
 #     2. Navigate to Settings -> Developer API -> Generate access token.
 # .   .   .   .   .   .   .   .   .   .   .   .   .   .   .   .   .   .   .   .
 #
+# Optional: reuse an already paired Tesla BLE key (e.g. from a previous SD card)
+# so the car does not need to be paired again. Drop /root/.ble/key_private.pem
+# onto the bootfs partition next to this file, renamed to "ble_key_private.pem",
+# and optionally key_public.pem renamed to "ble_key_public.pem". On first boot it
+# is installed to /root/.ble/key_private.pem (0600) (the public key is copied or
+# derived with openssl), and the copies on FAT32 bootfs are deleted automatically.
+# Only used when /root/.ble/key_private.pem does not already exist.
 # For BLE, provide your vehicle VIN here:
 #export TESLA_BLE_VIN=5YJ3E1EA4JF000001
 #
