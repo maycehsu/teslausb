@@ -399,14 +399,21 @@ def _storage_bar():
     except Exception:
         return ""
     v = s.get("volume")
+    q = s.get("quota")
     tc = s["teslacam"]
-    if v and v.get("total"):
-        pct = 100.0 * v["used"] / v["total"]
-        right = "剩餘 %s" % MG.hb(v["free"])
+    if q and q.get("bytes"):
+        pct = q["pct"]
+        left = "<span>已用 <b>%s</b> / %s（%.1f%%）</span><span class='muted'>剩餘 %s</span>" % (
+            MG.hb(q["used"]), MG.hb(q["bytes"]), pct, MG.hb(q["free"]))
     else:
-        pct, right = 0, ""
-    return ("<div class='cambar'><div class='sb'><div class='row'><span>TeslaCam <b>%s</b></span><span class='muted'>%s</span></div>"
-            "<div class='sbar'><i style='width:%.1f%%'></i></div></div><a href='/manage'>儲存空間 ›</a></div>" % (MG.hb(tc["bytes"]), right, pct))
+        if v and v.get("total"):
+            pct = 100.0 * v["used"] / v["total"]
+            right = "剩餘 %s" % MG.hb(v["free"])
+        else:
+            pct, right = 0, ""
+        left = "<span>TeslaCam <b>%s</b></span><span class='muted'>%s</span>" % (MG.hb(tc["bytes"]), right)
+    return ("<div class='cambar'><div class='sb'><div class='row'>%s</div>"
+            "<div class='sbar'><i style='width:%.1f%%'></i></div></div><a href='/manage'>儲存空間 ›</a></div>" % (left, min(100.0, pct)))
 
 
 def cam_page(css, esc, root, origin_note=""):

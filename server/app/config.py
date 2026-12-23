@@ -56,3 +56,17 @@ def web_bind():
 
 def pi_ip():
     return os.environ.get("PI_TAILSCALE_IP", "").strip()
+
+
+def archive_quota_bytes():
+    """Optional ARCHIVE_QUOTA_GB (GiB, > 0): archive quota used for storage percentage. None when unset/invalid."""
+    raw = (os.environ.get("ARCHIVE_QUOTA_GB") or "").strip()
+    if not raw:
+        return None
+    try:
+        gb = float(raw)
+    except ValueError:
+        return None
+    if not gb > 0 or gb != gb or gb == float("inf"):
+        return None
+    return int(gb * 1024 ** 3)

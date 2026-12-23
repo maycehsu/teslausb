@@ -16,6 +16,7 @@ Python 3.8+, stdlib only.
 """
 import errno, fcntl, json, os, re, secrets, shutil, stat, threading, time
 from contextlib import contextmanager
+import config as CFG
 
 CAM_ROOT = os.environ.get("TESLACAM_DIR") or os.environ.get("TESLAUSB_CAM_ROOT") or "/data/teslacam"
 TRASH = os.environ.get("TRASH_DIR") or os.environ.get("TESLAUSB_TRASH_DIR") or os.path.join(os.environ.get("STATE_DIR", "/data/state"), "trash")
@@ -426,7 +427,12 @@ def storage(mon_base):
         vol = dict(total=vu.total, free=vu.free, used=vu.used)
     except OSError:
         vol = None
-    return dict(cam_root=CAM_ROOT, trash_dir=TRASH,
+    quota = None
+    qb = CFG.archive_quota_bytes()
+    if qb:
+        used = s["total"][0] + tb          # trash still occupies the archive quota
+        quota = dict(bytes=qb, used=used, free=max(0, qb - used), pct=round(100.0 * used / qb, 2))
+    return dict(cam_root=CAM_ROOT, trash_dir=TRASH, quota=quota,
                 teslacam=dict(bytes=s["total"][0], files=s["total"][1]),
                 saved=dict(bytes=s["SavedClips"][0], files=s["SavedClips"][1]),
                 sentry=dict(bytes=s["SentryClips"][0], files=s["SentryClips"][1]),
@@ -463,7 +469,13 @@ def storage_panel(mon_base, manage_link=False):
     t = s["trash"]
     rows.append("<div class='srow'><span>垃圾桶</span><b>%s</b><span class='muted'>%d 批</span></div>" % (hb(t["bytes"]), t["batches"]))
     v = s["volume"]
-    if v:
+    q = s.get("quota")
+    if q:
+        rows.append("<div class='srow'><span>封存配額</span><b>已用 %s / %s（%.1f%%）</b><span class='muted'>剩餘 %s</span></div>%s" % (
+            hb(q["used"]), hb(q["bytes"]), q["pct"], hb(q["free"]), _bar(min(q["used"], q["bytes"]), q["bytes"])))
+        if v:
+            rows.append("<div class='srow sub'><span>NAS 磁碟</span><b>剩 %s</b><span class='muted'>共 %s</span></div>" % (hb(v["free"]), hb(v["total"])))
+    elif v:
         rows.append("<div class='srow'><span>儲存空間</span><b>剩 %s</b><span class='muted'>共 %s</span></div>%s" % (hb(v["free"]), hb(v["total"]), _bar(v["used"], v["total"])))
     rows.append("<div class='srow'><span>Pi 行車紀錄碟 / /backingfiles</span><b class='muted'>未知</b><span class='muted'>Pi 目前沒有回報容量</span></div>")
     link = " <a href='/manage'>管理影片 / 垃圾桶 →</a>" if manage_link else ""

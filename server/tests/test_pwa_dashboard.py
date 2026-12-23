@@ -206,6 +206,43 @@ class PwaDashboardTest(unittest.TestCase):
         html = self.req("GET", "/")[2].decode()
         self.assertEqual(self._pills(html), {"Pi": "線上", "Tailscale": "離線", "NAS": "已連線"})
 
+    def test_archive_quota(self):
+        import manage as MG
+        cam = os.path.join(self.tmp, "cam", "SavedClips", "2026-01-01_00-00-00")
+        os.makedirs(cam, exist_ok=True)
+        with open(os.path.join(cam, "2026-01-01_00-00-00-front.mp4"), "wb") as f:
+            f.write(b"x" * (5 * 1024 * 1024))
+        MG._SIZE_CACHE.clear()
+        old = os.environ.get("ARCHIVE_QUOTA_GB")
+        try:
+            os.environ["ARCHIVE_QUOTA_GB"] = "500"
+            MG._SIZE_CACHE.clear()
+            st = json.loads(self.req("GET", "/api/storage")[2])
+            q = st["quota"]
+            self.assertEqual(q["bytes"], 500 * 1024 ** 3)
+            self.assertEqual(q["used"], st["teslacam"]["bytes"] + st["trash"]["bytes"])
+            self.assertGreaterEqual(q["used"], 5 * 1024 * 1024)
+            self.assertAlmostEqual(q["pct"], round(100.0 * q["used"] / (500 * 1024 ** 3), 2))
+            self.assertIn("volume", st)
+            if st["volume"]:
+                self.assertNotAlmostEqual(q["pct"], round(100.0 * st["volume"]["used"] / st["volume"]["total"], 2), places=1)
+            for path in ("/cam", "/settings", "/manage/storage"):
+                html = self.req("GET", path)[2].decode()
+                self.assertIn("已用", html, path)
+                self.assertIn("500.0 GB", html, path)
+            os.environ.pop("ARCHIVE_QUOTA_GB", None)
+            st = json.loads(self.req("GET", "/api/storage")[2])
+            self.assertIsNone(st["quota"])
+            self.assertNotIn("封存配額", self.req("GET", "/settings")[2].decode())
+            os.environ["ARCHIVE_QUOTA_GB"] = "abc"
+            self.assertIsNone(json.loads(self.req("GET", "/api/storage")[2])["quota"])
+        finally:
+            if old is None:
+                os.environ.pop("ARCHIVE_QUOTA_GB", None)
+            else:
+                os.environ["ARCHIVE_QUOTA_GB"] = old
+            MG._SIZE_CACHE.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

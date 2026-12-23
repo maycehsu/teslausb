@@ -16,6 +16,8 @@ services:
       API_TOKEN: "${API_TOKEN:?Set API_TOKEN in .env}"
       DAEMON_TOKEN: "${DAEMON_TOKEN:-}"
       PI_TAILSCALE_IP: "${PI_TAILSCALE_IP:-}"
+      # Optional archive quota in GiB; when set, storage % / remaining are TeslaCam(+trash) used / quota.
+      ARCHIVE_QUOTA_GB: "${ARCHIVE_QUOTA_GB:-}"
       STATE_DIR: "/data/state"
       TESLACAM_DIR: "/data/teslacam"
       PARTIAL_DIR: "/data/partial"
