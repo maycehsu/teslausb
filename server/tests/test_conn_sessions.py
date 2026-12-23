@@ -131,9 +131,9 @@ class DiagnosticsCardRenderTest(unittest.TestCase):
         self.assertIn("class='scard", h)
         self.assertIn("連線中", h)
         self.assertIn("Wi-Fi 斷線（車子移動）", h)
-        self.assertIn("<b>✓</b> Green_B2 (-78 dBm)", h)
-        self.assertIn("<b>✓</b> Tailscale", h)
-        self.assertIn("<b>✓</b> NAS", h)
+        self.assertIn("<div class='sg ok'><i></i><span>Wi-Fi -78</span>", h)
+        self.assertIn("<div class='sg ok'><i></i><span>Tailscale</span>", h)
+        self.assertIn("<div class='sg ok'><i></i><span>NAS</span>", h)
         self.assertIn("已傳 5 檔 · 100.0 MB", h)
         self.assertIn("<details", h)
         self.assertLess(h.index("連線中"), h.index("Wi-Fi 斷線（車子移動）"))
@@ -141,7 +141,7 @@ class DiagnosticsCardRenderTest(unittest.TestCase):
     def test_failed_stage_cross(self):
         evs = [ev(0, "ssid_connected", ssid="Home", rssi_dbm=-60), ev(20, "tailscale_disconnected", error="x")]
         h = WEB.session_cards_html(CS.build_sessions(evs, [], {}, False, now=T0 + 9000))
-        self.assertIn("<b>✕</b> Tailscale", h)
+        self.assertIn("<div class='sg fail'><i></i><span>Tailscale</span>", h)
         self.assertIn("Tailscale 問題", h)
 
 

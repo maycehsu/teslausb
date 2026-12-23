@@ -165,7 +165,7 @@ class PwaDashboardTest(unittest.TestCase):
     def _pills(self, html):
         import re
         out = {}
-        for label, txt in re.findall(r"<span class='k'>(Pi|Tailscale|NAS)</span><span class='st'><i></i>([^<]*)</span>", html):
+        for label, txt in re.findall(r"<span class='lk-t'>(Pi|Tailscale|NAS)</span><span class='lk-s'>([^<]*)</span>", html):
             out[label] = txt
         return out
 
@@ -190,11 +190,11 @@ class PwaDashboardTest(unittest.TestCase):
         for path in ("/", "/fragment/overview"):
             html = self.req("GET", path)[2].decode()
             self.assertEqual(self._pills(html), {"Pi": "離線", "Tailscale": "離線", "NAS": "未連線"}, path)
-            strip = html.split("<div class='strip'>", 1)[1].split("<div id='livepanel'>", 1)[0]
+            strip = html.split("<div class='hero'>", 1)[1].split("<div id='livepanel'>", 1)[0]
             self.assertNotIn("OldWifi", strip, path)
             self.assertNotIn("teslausb-test", strip, path)
         diag = self.req("GET", "/diagnostics")[2].decode()
-        self.assertIn("<div class='k'>Tailscale</div><div class='v'>離線</div>", diag)
+        self.assertIn("<span class='il'>Tailscale</span><span class='iv'>離線</span>", diag)
 
     def test_status_strip_daemon_connected(self):
         c = self.srv.control

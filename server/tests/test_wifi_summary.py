@@ -86,7 +86,7 @@ class LatestFiveFoldTest(unittest.TestCase):
 
     def test_session_cards_fold_after_five(self):
         h = WEB.session_cards_html(self._sessions(8))
-        self.assertEqual(h.count("<details class='scard"), 8)
+        self.assertEqual(h.count("data-detail='session'"), 8)
         self.assertIn("<details class='more-fold'><summary>顯示更早的紀錄（共 3 筆）</summary>", h)
         fold = h.index("more-fold")
         self.assertLess(h.index("S4"), fold)
