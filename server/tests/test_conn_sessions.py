@@ -145,5 +145,71 @@ class DiagnosticsCardRenderTest(unittest.TestCase):
         self.assertIn("Tailscale 問題", h)
 
 
+class LiveSessionDaemonStatusTest(unittest.TestCase):
+    """Live session opened by the NAS sync after wake-up, without ssid/tailscale_connected events in it."""
+
+    def live_inputs(self):
+        # previous session ends with the buffered wake-up milestones (old timestamps)
+        prev = cycle(0) + [ev(20, "pi_sleep", ssid="Green_B2", rssi_dbm=-78)]
+        # new session: only the NAS transfer + an advanced RSSI sample
+        cur = [ev(3000, "wifi_rssi_update", tier="advanced", ssid="Green_B2", rssi_dbm=-75)]
+        return prev + cur, [nas(2990, 3080, 0, 0)]
+
+    def build(self, ds, dc=True):
+        evs, nss = self.live_inputs()
+        return CS.build_sessions(evs, nss, {"disconnect": T0 + 3090}, daemon_connected=dc, now=T0 + 3200,
+                                 daemon_status=ds)
+
+    def test_live_status_fills_wifi_and_tailscale(self):
+        ds = {"connected": True, "current_ssid": "Green_B2", "signal_dbm": -76, "tailscale_online": True}
+        ss = self.build(ds)
+        s = ss[0]
+        self.assertTrue(s["ongoing"])
+        self.assertEqual(s["end_reason"], "連線中")
+        self.assertEqual(s["wifi"]["status"], "ok")
+        self.assertEqual(s["wifi"]["ssid"], "Green_B2")
+        self.assertIsNotNone(s["wifi"]["rssi_dbm"])
+        self.assertEqual(s["tailscale"]["status"], "ok")
+        self.assertEqual(s["nas"]["status"], "ok")
+        h = WEB.session_cards_html(ss)
+        self.assertIn("<div class='sg ok'><i></i><span>Wi-Fi -75</span>", h)
+        self.assertIn("<div class='sg ok'><i></i><span>Tailscale</span>", h)
+        # earlier sessions are not rewritten by the live status
+        for old in ss[1:]:
+            self.assertFalse(old["ongoing"])
+
+    def test_live_status_fills_rssi_from_daemon_when_missing(self):
+        ds = {"connected": True, "current_ssid": "Green_B2", "signal_dbm": -76, "tailscale_online": True}
+        ss = CS.build_sessions([], [nas(2990, 3080, 0, 0)], {}, daemon_connected=True, now=T0 + 3200, daemon_status=ds)
+        s = ss[0]
+        self.assertTrue(s["ongoing"])
+        self.assertEqual((s["wifi"]["status"], s["wifi"]["ssid"], s["wifi"]["rssi_dbm"]), ("ok", "Green_B2", -76))
+        self.assertEqual(s["tailscale"]["status"], "ok")
+        self.assertIn("<div class='sg ok'><i></i><span>Wi-Fi -76</span>", WEB.session_cards_html(ss))
+
+    def test_tailscale_offline_is_not_marked_ok(self):
+        ds = {"connected": True, "current_ssid": "Green_B2", "signal_dbm": -76, "tailscale_online": False}
+        s = self.build(ds)[0]
+        self.assertTrue(s["ongoing"])
+        self.assertEqual(s["wifi"]["status"], "ok")
+        self.assertNotEqual(s["tailscale"]["status"], "ok")
+        self.assertEqual(s["nas"]["status"], "ok")  # NAS reachable alone never implies Tailscale
+
+    def test_tailscale_unknown_is_not_marked_ok(self):
+        ds = {"connected": True, "current_ssid": "Green_B2", "signal_dbm": -76, "tailscale_online": None}
+        s = self.build(ds)[0]
+        self.assertNotEqual(s["tailscale"]["status"], "ok")
+
+    def test_no_daemon_status_keeps_unknown(self):
+        s = self.build(None)[0]
+        self.assertNotEqual(s["wifi"]["status"], "ok")
+        self.assertNotEqual(s["tailscale"]["status"], "ok")
+
+    def test_daemon_offline_does_not_fill(self):
+        ds = {"connected": False, "current_ssid": "Green_B2", "signal_dbm": -76, "tailscale_online": True}
+        ss = self.build(ds, dc=False)
+        self.assertNotEqual(ss[0]["tailscale"]["status"], "ok")
+
+
 if __name__ == "__main__":
     unittest.main()

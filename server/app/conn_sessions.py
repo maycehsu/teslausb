@@ -86,13 +86,15 @@ def _new(start):
 
 
 def build_sessions(events, nas_sessions=None, marks=None, daemon_connected=None, now=None,
-                   gap=GAP_SEC, limit=50):
+                   gap=GAP_SEC, limit=50, daemon_status=None):
     """Return list of session dicts, newest first.
 
     events: connectivity event dicts (any order) with ts_epoch, step, tier, ...
     nas_sessions: teslausb_report sessions (start, end, files, bytes, status)
     marks: dict with 'disconnect' epoch (Pi archive-finished mark) or None
     daemon_connected: True/False/None -- whether the daemon link is currently up
+    daemon_status: optional live daemon status dict (current_ssid, signal_dbm, tailscale_online).
+        Used only to fill stages of the live (ongoing) session that have no evidence yet.
     """
     now = float(now if now is not None else time.time())
     evs = sorted([e for e in (events or []) if _f(e.get("ts_epoch")) is not None],
@@ -163,12 +165,41 @@ def build_sessions(events, nas_sessions=None, marks=None, daemon_connected=None,
     out = []
     n = len(sessions)
     for i, s in enumerate(sessions):
-        out.append(_summarize(s, i, n, i + 1 < n and sessions[i + 1] or None, daemon_connected, now, gap))
+        out.append(_summarize(s, i, n, i + 1 < n and sessions[i + 1] or None, daemon_connected, now, gap,
+                              daemon_status))
     out.reverse()
     return out[:limit] if limit else out
 
 
-def _summarize(s, idx, n, nxt, daemon_connected, now, gap):
+def _merge_live_status(wifi, tailscale, daemon_status):
+    """Fill unknown stages of the live session from the Pi's current daemon status.
+
+    Wi-Fi: the daemon reports the SSID it is currently associated with, so a present
+    current_ssid (or an SSID already known for the session) means Wi-Fi is up.
+    Tailscale: only the daemon's own Tailscale check (tailscale_online is True) counts;
+    NAS reachability is never used to infer Tailscale.
+    Stages already marked ok/fail from events are left unchanged.
+    """
+    ds = daemon_status or {}
+    if not ds.get("connected"):
+        return
+    live_ssid = ds.get("current_ssid") or None
+    if wifi.get("status") not in ("ok", "fail") and (live_ssid or wifi.get("ssid")):
+        wifi["status"] = "ok"
+        if not wifi.get("ssid") and live_ssid:
+            wifi["ssid"] = live_ssid
+        if wifi.get("rssi_dbm") is None and ds.get("signal_dbm") is not None:
+            try:
+                wifi["rssi_dbm"] = int(ds.get("signal_dbm"))
+            except (TypeError, ValueError):
+                pass
+            if wifi.get("rssi_min") is None:
+                wifi["rssi_min"] = wifi["rssi_dbm"]
+    if tailscale.get("status") not in ("ok", "fail") and ds.get("tailscale_online") is True:
+        tailscale["status"] = "ok"
+
+
+def _summarize(s, idx, n, nxt, daemon_connected, now, gap, daemon_status=None):
     evs = s["events"]
     start = s["start"]
     end = s["last"]
@@ -312,6 +343,15 @@ def _summarize(s, idx, n, nxt, daemon_connected, now, gap):
         wifi_failed = False
 
     label, kind, code = REASON[rk]
+    wifi_stage = {"status": st(wifi_ok, wifi_failed), "ssid": ssid,
+                  "rssi_dbm": rssis[-1] if rssis else None,
+                  "rssi_min": min(rssis) if rssis else None}
+    ts_stage = {"status": st(ts_ok, ts_failed)}
+    if ongoing and is_last and daemon_connected:
+        # e.g. the Pi woke up and its NAS sync started a new session while the
+        # ssid_connected / tailscale_connected milestones (buffered, old timestamps)
+        # were attributed to the previous session.
+        _merge_live_status(wifi_stage, ts_stage, daemon_status)
     tl = []
     for e in evs:
         if e.get("tier") == "advanced":
@@ -351,10 +391,8 @@ def _summarize(s, idx, n, nxt, daemon_connected, now, gap):
         "last_ts": end,
         "duration_sec": max(0, int(round(dur_to - start))),
         "ongoing": ongoing,
-        "wifi": {"status": st(wifi_ok, wifi_failed), "ssid": ssid,
-                 "rssi_dbm": rssis[-1] if rssis else None,
-                 "rssi_min": min(rssis) if rssis else None},
-        "tailscale": {"status": st(ts_ok, ts_failed)},
+        "wifi": wifi_stage,
+        "tailscale": ts_stage,
         "nas": {"status": st(nas_ok, nas_failed)},
         "transfer": {"files": files, "bytes": nbytes, "summary": tsum, "state": tstate,
                      "nas_sessions": len(s["nas"]), "statuses": nas_statuses},
@@ -369,10 +407,14 @@ def collect(ctrl, data, level="all", limit=50, now=None):
     """Convenience: gather inputs from the control store and report data."""
     events = ctrl.list_connectivity_events(level="all", limit=500) if ctrl is not None else []
     dc = None
+    ds = None
     if ctrl is not None:
         try:
-            dc = bool(ctrl.get_daemon_status().get("connected"))
+            ds = ctrl.get_daemon_status() or {}
+            dc = bool(ds.get("connected"))
         except Exception:
             dc = None
+            ds = None
     data = data or {}
-    return build_sessions(events, data.get("sessions") or [], data.get("marks") or {}, dc, now=now, limit=limit)
+    return build_sessions(events, data.get("sessions") or [], data.get("marks") or {}, dc, now=now, limit=limit,
+                          daemon_status=ds)
