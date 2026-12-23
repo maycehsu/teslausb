@@ -1512,6 +1512,68 @@ class DaemonController:
             pass
         return ev
 
+    # ---- Boot / power-loss detection (boot_state.json: one write per daemon start + one on clean stop) ----
+    def _uptime_sec(self):
+        try:
+            with open("/proc/uptime", "r", encoding="utf-8") as f:
+                return round(float(f.read().split()[0]), 1)
+        except (OSError, ValueError, IndexError):
+            return None
+
+    def check_boot_state(self, now=None):
+        """On daemon startup: compare the kernel boot_id with boot_state.json.
+
+        boot_id changed  -> the Pi rebooted: emit a buffered basic 'pi_boot' event with
+                            power_loss = previous run did not stop cleanly (no SIGTERM/SIGINT).
+        same boot_id     -> daemon restarted within the same boot: emit 'daemon_start' (advanced).
+        Writes boot_state.json once per daemon start (clean_shutdown False).
+        """
+        t = float(now) if now is not None else time.time()
+        path = os.path.join(self.state_dir, "boot_state.json")
+        self._boot_state_file = path
+        cur = self._boot_id()
+        self._cur_boot_id = cur
+        prev = read_json(path, None)
+        ev = None
+        if isinstance(prev, dict) and cur and prev.get("boot_id") and prev.get("boot_id") != cur:
+            clean = bool(prev.get("clean_shutdown"))
+            self._boot_power_loss = not clean
+            self._boot_prev_clean = clean
+            meta = {"reason": "pi_boot", "prev_boot_id": prev.get("boot_id"), "boot_id": cur,
+                    "power_loss": not clean, "prev_clean_shutdown": clean,
+                    "prev_started_ts": prev.get("started_ts"), "prev_shutdown_ts": prev.get("shutdown_ts"),
+                    "uptime_sec": self._uptime_sec()}
+            ev = self.emit_connectivity_event(
+                "basic", "pi_boot",
+                detail=("Pi rebooted after %s" % ("clean shutdown" if clean else "power loss / unclean shutdown")),
+                meta=meta, ts_epoch=t)
+        elif isinstance(prev, dict) and cur and prev.get("boot_id") == cur:
+            self._boot_power_loss = None
+            ev = self.emit_connectivity_event(
+                "advanced", "daemon_start", detail="Daemon restarted (same boot)",
+                meta={"reason": "daemon_restart", "boot_id": cur}, ts_epoch=t)
+        try:
+            atomic_write_json(path, {"boot_id": cur, "started_ts": round(t, 3), "clean_shutdown": False})
+        except OSError as e:
+            LOG.debug("Could not write boot_state.json: %s", e)
+        return ev
+
+    def mark_clean_shutdown(self, now=None):
+        """SIGTERM/SIGINT (systemd stop, reboot, shutdown): remember this stop was clean."""
+        t = float(now) if now is not None else time.time()
+        path = getattr(self, "_boot_state_file", None) or os.path.join(self.state_dir, "boot_state.json")
+        st = read_json(path, None)
+        if not isinstance(st, dict):
+            st = {"boot_id": self._boot_id(), "started_ts": None}
+        st["clean_shutdown"] = True
+        st["shutdown_ts"] = round(t, 3)
+        try:
+            atomic_write_json(path, st)
+            return True
+        except OSError as e:
+            LOG.debug("Could not write boot_state.json: %s", e)
+            return False
+
     def persist_session_state(self, wifi_up, ts_up, nas_up, ssid, rssi, ended, now=None):
         """Write the tiny session file on state change, and at most once per 60 s otherwise."""
         t = float(now) if now is not None else time.time()
@@ -1830,6 +1892,11 @@ class DaemonController:
             "upload_state": "uploading" if self.is_upload_active() else "idle",
             "synced_pause_state": self.get_pause_state().get("paused", False),
         }
+        boot_id = getattr(self, "_cur_boot_id", None) or self._boot_id()
+        if boot_id:
+            body["boot_id"] = boot_id
+        if getattr(self, "_boot_power_loss", None) is not None:
+            body["boot_power_loss"] = bool(self._boot_power_loss)
         s_on, s_pct = self.read_sentry_conf()
         if s_on is not None and s_pct is not None:
             body["synced_sentry_on_transfer"] = s_on
@@ -1939,6 +2006,11 @@ class DaemonController:
         except Exception as e:
             LOG.warning("check_previous_session failed: %s", e)
 
+        try:
+            self.check_boot_state()
+        except Exception as e:
+            LOG.warning("check_boot_state failed: %s", e)
+
         t_poll = threading.Thread(target=self.poll_loop, name="poll-loop", daemon=True)
         t_tel = threading.Thread(target=self.telemetry_loop, name="telemetry-loop", daemon=True)
         t_poll.start()
@@ -1948,6 +2020,10 @@ class DaemonController:
             self._stop_event.wait(1.0)
         t_poll.join(timeout=3.0)
         t_tel.join(timeout=3.0)
+        try:
+            self.mark_clean_shutdown()
+        except Exception as e:
+            LOG.warning("mark_clean_shutdown failed: %s", e)
 
 
 def run_with_upload_lock(ctrl, argv):

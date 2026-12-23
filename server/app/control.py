@@ -266,6 +266,7 @@ class ControlStore:
         now = time.time()
         with self._lock:
             cur = self._kv_get("daemon_presence") or {}
+            self._track_presence_locked(cur, data, now)
             cur["last_seen"] = now
             for k in (
                 "daemon_version", "current_ssid", "signal_dbm", "freq", "rate",
@@ -284,6 +285,59 @@ class ControlStore:
             self._conn.commit()
             self._bump()
             return self.get_daemon_status()
+
+    # ---- Server-observed daemon presence: offline gaps (written only on reconnect, not per heartbeat) ----
+    PRESENCE_KEEP = 300
+
+    def _track_presence_locked(self, cur, data, now):
+        """Remember when the daemon link dropped (last heartbeat before the gap) and when it came back.
+
+        cur is the stored presence BEFORE this heartbeat updates last_seen. A gap is recorded only when the
+        daemon comes back after being offline longer than DAEMON_ONLINE_TTL, so there is one write per gap.
+        boot_id (new daemons only) lets the session view tell a reboot from a plain Wi-Fi drop.
+        """
+        prev_seen = cur.get("last_seen")
+        prev_boot = cur.get("boot_id")
+        boot = data.get("boot_id")
+        boot = str(boot)[:64] if boot else None
+        try:
+            gap = prev_seen is not None and (now - float(prev_seen)) > DAEMON_ONLINE_TTL
+        except (TypeError, ValueError):
+            gap = False
+        if gap:
+            gaps = self._kv_get("daemon_presence_gaps") or []
+            rec = {"offline_ts": float(prev_seen), "online_ts": now,
+                   "prev_boot_id": prev_boot, "boot_id": boot}
+            if isinstance(data.get("boot_power_loss"), bool):
+                rec["power_loss"] = data.get("boot_power_loss")
+            gaps.append(rec)
+            self._kv_set("daemon_presence_gaps", gaps[-self.PRESENCE_KEEP:])
+        if boot and not gap:
+            gaps = self._kv_get("daemon_presence_gaps") or []
+            if gaps and not gaps[-1].get("boot_id") and gaps[-1].get("online_ts") and now - float(gaps[-1]["online_ts"]) <= 300:
+                gaps[-1]["boot_id"] = boot
+                if not gaps[-1].get("prev_boot_id") and prev_boot:
+                    gaps[-1]["prev_boot_id"] = prev_boot
+                if isinstance(data.get("boot_power_loss"), bool):
+                    gaps[-1]["power_loss"] = data.get("boot_power_loss")
+                self._kv_set("daemon_presence_gaps", gaps)
+        if boot:
+            cur["boot_id"] = boot
+        if isinstance(data.get("boot_power_loss"), bool):
+            cur["boot_power_loss"] = data.get("boot_power_loss")
+
+    def get_presence_gaps(self):
+        """Offline gaps observed by the Server, plus the current open gap when the daemon is offline now."""
+        now = time.time()
+        with self._lock:
+            gaps = list(self._kv_get("daemon_presence_gaps") or [])
+            cur = self._kv_get("daemon_presence") or {}
+        last_seen = cur.get("last_seen")
+        connected = (self._active_polls > 0) or (last_seen is not None and (now - float(last_seen)) <= DAEMON_ONLINE_TTL)
+        if last_seen is not None and not connected:
+            gaps.append({"offline_ts": float(last_seen), "online_ts": None,
+                         "prev_boot_id": cur.get("boot_id"), "boot_id": None, "open": True})
+        return gaps
 
     def get_daemon_status(self):
         now = time.time()
@@ -314,6 +368,8 @@ class ControlStore:
                 last_battery_pct=cur.get("last_battery_pct"),
                 last_battery_at=cur.get("last_battery_at"),
                 last_sentry_decision=cur.get("last_sentry_decision"),
+                boot_id=cur.get("boot_id"),
+                boot_power_loss=cur.get("boot_power_loss"),
             )
 
     # ---- Command queue ----
@@ -447,6 +503,7 @@ class ControlStore:
         with self._lock:
             self._active_polls += 1
             cur = self._kv_get("daemon_presence") or {}
+            self._track_presence_locked(cur, {}, time.time())
             cur["last_seen"] = time.time()
             self._kv_set("daemon_presence", cur)
             self._conn.commit()
@@ -463,6 +520,7 @@ class ControlStore:
             finally:
                 self._active_polls = max(0, self._active_polls - 1)
                 cur = self._kv_get("daemon_presence") or {}
+                self._track_presence_locked(cur, {}, time.time())
                 cur["last_seen"] = time.time()
                 self._kv_set("daemon_presence", cur)
                 self._conn.commit()

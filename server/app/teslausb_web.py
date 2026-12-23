@@ -3132,6 +3132,80 @@ def session_status(s):
     return title, kind, outcome
 
 
+def _hms(t):
+    return time.strftime("%H:%M:%S", time.localtime(t)) if t else "—"
+
+
+def wifi_span_txt(s):
+    """Wi-Fi connection span of a session: '12/23 20:51:32 – 21:37:10（45 分鐘）' or '... – 現在（連線中 · 已連 X）'."""
+    a = s.get("wifi_start_ts") or s["start_ts"]
+    head = time.strftime("%m/%d ", time.localtime(a)) + _hms(a)
+    if s.get("wifi_ongoing"):
+        return "%s – 現在（連線中 · 已連 %s）" % (head, _dur_zh(s.get("wifi_duration_sec")))
+    b = s.get("wifi_end_ts")
+    return "%s – %s（%s）" % (head, _hms(b) if b else "—", _dur_zh(s.get("wifi_duration_sec")))
+
+
+def transfer_span_txt(s):
+    a = s.get("transfer_start_ts")
+    if not a or s.get("transfer_span_state") == "none":
+        return "未傳輸"
+    if int((s.get("transfer") or {}).get("files") or 0) == 0 and s.get("transfer_span_state") == "done":
+        return "未傳輸（無檔案待傳）"
+    head = time.strftime("%m/%d ", time.localtime(a)) + _hms(a)
+    st = s.get("transfer_span_state")
+    if s.get("transfer_ongoing"):
+        return "%s – 現在（傳輸中 · %s）" % (head, _dur_zh(s.get("transfer_duration_sec")))
+    tail = {"failed": " · 傳輸中斷／失敗時停止計時", "done": ""}.get(st, "")
+    b = s.get("transfer_end_ts")
+    return "%s – %s（%s%s）" % (head, _hms(b) if b else "—", _dur_zh(s.get("transfer_duration_sec")), tail)
+
+
+def duration_pills_txt(s):
+    """Concise card-face line: 'Wi-Fi 51 分鐘 · 傳輸 34 分鐘' / 'Wi-Fi 連線中 · 已連 51 分鐘 · 傳輸 34 分鐘'."""
+    if "wifi_duration_sec" not in s:
+        return ""
+    if s.get("wifi_ongoing"):
+        w = "Wi-Fi 連線中 · 已連 %s" % _dur_zh(s.get("wifi_duration_sec"))
+    else:
+        w = "Wi-Fi %s" % _dur_zh(s.get("wifi_duration_sec"))
+    if not s.get("transfer_start_ts") or s.get("transfer_span_state") == "none":
+        t = "未傳輸"
+    elif int((s.get("transfer") or {}).get("files") or 0) == 0 and s.get("transfer_span_state") == "done":
+        t = "未傳輸"
+    elif s.get("transfer_ongoing"):
+        t = "傳輸中 %s" % _dur_zh(s.get("transfer_duration_sec"))
+    else:
+        t = "傳輸 %s" % _dur_zh(s.get("transfer_duration_sec"))
+        if s.get("transfer_span_state") == "failed":
+            t += "（已停止）"
+    return w + " · " + t
+
+
+def disconnect_txt(s):
+    """Last-connection / disconnect time and reason, noting Server inference vs Pi backfill."""
+    code = s.get("disconnect_reason_code")
+    if s.get("wifi_ongoing") or code == "online":
+        st = s.get("transfer_span_state")
+        if st in ("done", "failed") and not s.get("transfer_ongoing"):
+            return "仍在線 · 傳輸已%s，等待哨兵關閉／斷電" % ("結束" if st == "done" else "中斷")
+        return "仍在線"
+    ts = s.get("disconnect_ts")
+    when = (time.strftime("%m/%d ", time.localtime(ts)) + _hms(ts)) if ts else "時間未記錄"
+    reason = s.get("disconnect_reason") or "已結束"
+    src = s.get("disconnect_source")
+    if s.get("disconnect_confirmed"):
+        tag = "Pi 紀錄確認" + ("（重連後回補）" if code in ("wifi", "power_loss", "clean_reboot", "reboot") else "")
+    elif src == "server":
+        tag = "Server 端推估"
+    else:
+        tag = ""
+    txt = "%s · %s" % (when, reason)
+    if s.get("disconnect_detail") and code == "wifi":
+        txt += " · " + _redact_ips(s.get("disconnect_detail"))
+    return txt + ("（%s）" % tag if tag else "")
+
+
 def session_cards_html(sessions):
     if not sessions:
         return "<div class='panel muted' style='padding:16px'>尚無連線階段</div>"
@@ -3168,6 +3242,11 @@ def session_cards_html(sessions):
                                "連線結果", (title if title in ("傳輸中", "連線中") else "連線中") if outcome == "live" else ("成功" if outcome == "success" else ("待確認" if outcome == "pending" else "已結束")),
                                "ok" if outcome in ("live", "success") else ("warn" if outcome == "pending" else "off")))
         d.append(_info_row("clock", "blue", "時間區間", "%s（%s）" % (_full_range(s), _dur_zh(s.get("duration_sec")))))
+        if "wifi_duration_sec" in s:
+            d.append(_info_row("wifi", "blue", "Wi-Fi 連線時間", wifi_span_txt(s)))
+            d.append(_info_row("sync", "green" if s.get("transfer_span_state") == "done" else ("orange" if s.get("transfer_span_state") == "failed" else "grey"),
+                               "rsync 傳輸時間", transfer_span_txt(s)))
+            d.append(_info_row("clock", "green" if s.get("wifi_ongoing") else "grey", "最後連線／斷線", disconnect_txt(s)))
         wsz = ssid or "—"
         if rssi is not None:
             wsz += " · %d dBm" % int(rssi)
@@ -3239,7 +3318,7 @@ def session_cards_html(sessions):
                 fail_line + fail_txt,
                 _isvg(GI["wifi"]), esc(wifi_txt),
                 _isvg(GI["files"]), esc(_session_files_txt(s)),
-                _isvg(GI["clock"]), esc(_dur_zh(s.get("duration_sec"))),
+                _isvg(GI["clock"]), esc(duration_pills_txt(s) or _dur_zh(s.get("duration_sec"))),
                 "".join(d)))
     return "<div id='connlog-panel'>" + fold_older(cards, "scards") + "</div>"
 
@@ -3491,8 +3570,10 @@ def overview_html(data, days, n, ctrl=None):
     minis = []
     for s in sessions[:8]:
         title, kind, outcome = session_status(s)
-        minis.append("<a class='mini' href='/diagnostics' data-outcome='%s'><div class='mt'>%s</div><div class='mv'>%s</div><div class='ms %s'>%s</div></a>" % (
-            esc(outcome), esc(_full_range(s)), esc(_session_files_txt(s)), esc(kind), esc(title)))
+        dur = duration_pills_txt(s)
+        minis.append("<a class='mini' href='/diagnostics' data-outcome='%s'><div class='mt'>%s</div><div class='mv'>%s</div>%s<div class='ms %s'>%s</div></a>" % (
+            esc(outcome), esc(_full_range(s)), esc(_session_files_txt(s)),
+            ("<div class='mt'>%s</div>" % esc(dur)) if dur else "", esc(kind), esc(title)))
     if not minis:
         for s in reversed(data["sessions"][-8:]):
             minis.append("<a class='mini' href='/diagnostics'><div class='mt'>%s</div><div class='mv'>%s</div><div class='ms'>%d 檔</div></a>" % (

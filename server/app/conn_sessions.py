@@ -116,7 +116,8 @@ def _server_marks(nas_sessions):
 
 
 def build_sessions(events, nas_sessions=None, marks=None, daemon_connected=None, now=None,
-                   gap=GAP_SEC, limit=50, daemon_status=None, server_marks=None):
+                   gap=GAP_SEC, limit=50, daemon_status=None, server_marks=None,
+                   presence_gaps=None):
     """Return list of session dicts, newest first.
 
     events: connectivity event dicts (any order) with ts_epoch, step, tier, ...
@@ -196,6 +197,8 @@ def build_sessions(events, nas_sessions=None, marks=None, daemon_connected=None,
         cleaned.append(sx)
     sessions = cleaned
 
+    sessions = _stitch_wifi_down(sessions, gap)
+
     # disconnect mark (Pi finished archiving) -> belongs to the session covering / just before it
     mk = _f((marks or {}).get("disconnect"))
     if mk is not None:
@@ -217,6 +220,7 @@ def build_sessions(events, nas_sessions=None, marks=None, daemon_connected=None,
     for i, s in enumerate(sessions):
         out.append(_summarize(s, i, n, i + 1 < n and sessions[i + 1] or None, daemon_connected, now, gap,
                               daemon_status))
+    _add_durations(sessions, out, daemon_connected, daemon_status, presence_gaps, now)
     out.reverse()
     return out[:limit] if limit else out
 
@@ -731,7 +735,12 @@ def collect(ctrl, data, level="all", limit=50, now=None):
     events = ctrl.list_connectivity_events(level="all", limit=500) if ctrl is not None else []
     dc = None
     ds = None
+    gaps = None
     if ctrl is not None:
+        try:
+            gaps = ctrl.get_presence_gaps()
+        except Exception:
+            gaps = None
         try:
             ds = ctrl.get_daemon_status() or {}
             dc = bool(ds.get("connected"))
@@ -740,4 +749,389 @@ def collect(ctrl, data, level="all", limit=50, now=None):
             ds = None
     data = data or {}
     return build_sessions(events, data.get("sessions") or [], data.get("marks") or {}, dc, now=now, limit=limit,
-                          daemon_status=ds, server_marks=_server_marks(data.get("sessions")))
+                          daemon_status=ds, server_marks=_server_marks(data.get("sessions")),
+                          presence_gaps=gaps)
+
+
+# ---------------------------------------------------------------------------------------------
+# Wi-Fi connection span vs rsync transfer span, Server-side disconnect inference and backfill.
+# ---------------------------------------------------------------------------------------------
+
+WIFI_DOWN_TAIL_STEPS = ("wifi_disconnected", "ssid_scan", "ssid_scan_detail", "wifi_rssi_update", "error")
+BOOT_STEPS = ("pi_boot", "pi_sleep", "power_off")
+CONNECT_STEPS = ("ssid_connected", "tailscale_connected", "nas_connected")
+PRESENCE_SLACK = 180     # a Server-observed offline time may sit this far after the session's last record
+WIFI_BLIP_SEC = 120      # Wi-Fi back within this time after a drop (no reboot) => brief drop, not the session end
+REBOOT_NEAR = 900        # a boot detected this soon after reconnect belongs to that reconnect
+
+DISC_ZH = {
+    "online": "仍在線",
+    "wifi": "Wi-Fi 斷線（離開範圍或訊號中斷）",
+    "power_loss": "已確認斷電重開（車子休眠斷電）",
+    "clean_reboot": "正常重開機（關機重開）",
+    "reboot": "斷電重開",
+    "inferred_done": "傳輸結束後離線（待重連確認，預期可能已斷電）",
+    "inferred_failed": "傳輸中斷後離線（待重連確認，預期可能已斷電）",
+    "inferred_active": "連線中斷（原因待確認）",
+    "inferred_idle": "離線（待重連確認，預期可能已斷電）",
+    "server_link": "Server 連線中斷（Wi-Fi 仍連線）",
+    "reconnected": "已重新連線（斷線原因待確認）",
+    "ended": "已結束（斷線原因未記錄）",
+}
+
+STEP_ZH.update({"pi_boot": "Pi 重新開機"})
+
+
+def _is_wifi_down(e):
+    step = e.get("step") or ""
+    return step == "wifi_disconnected" or (step == "error" and e.get("failed_step") == "ssid_connected")
+
+
+def _ev_t(e):
+    return _f(e.get("ts_epoch"), 0.0)
+
+
+def _stitch_wifi_down(sessions, gap):
+    """Move a buffered Wi-Fi disconnect that belongs to the END of the previous connection back onto it.
+
+    The Pi can only upload a wifi_disconnected after it reconnects, often long after the previous session's
+    last record (beyond the grouping gap), so it may land alone in its own group or at the head of the
+    reconnect session. It is attached to the immediately preceding session, never merged with the reconnect.
+    """
+    i = 1
+    while i < len(sessions):
+        s = sessions[i]
+        prev = sessions[i - 1]
+        evs = s["events"]
+        if not evs or s["nas"]:
+            i += 1
+            continue
+        # leading run: wifi_down (possibly with scan / error companions) before any connect milestone
+        lead = []
+        for e in evs:
+            st = e.get("step") or ""
+            if st in CONNECT_STEPS or st in BOOT_STEPS or st.startswith("rsync_"):
+                break
+            if st in WIFI_DOWN_TAIL_STEPS:
+                lead.append(e)
+                continue
+            break
+        if not any(_is_wifi_down(e) for e in lead):
+            i += 1
+            continue
+        wd = min(_ev_t(e) for e in lead if _is_wifi_down(e))
+        if wd < prev["start"] - 5 or wd > s["start"] + 1 and len(lead) < len(evs):
+            i += 1
+            continue
+        # previous session must not already have reconnected after wd
+        if any((e.get("step") or "") in CONNECT_STEPS and _ev_t(e) > wd + 1 for e in prev["events"]):
+            i += 1
+            continue
+        rest = evs[len(lead):]
+        prev["events"].extend(lead)
+        prev["events"].sort(key=lambda e: (_ev_t(e), e.get("seq") or 0))
+        prev["backfill_wifi_down"] = True
+        if not rest and not s.get("marks"):
+            sessions.pop(i)
+            continue
+        s["events"] = rest
+        if rest:
+            s["start"] = min(_ev_t(e) for e in rest)
+        i += 1
+    return sessions
+
+
+def _nas_activity_end(ns):
+    """End of real transfer activity in a NAS session, ignoring mark:* connections (reachable probes after the upload)."""
+    ends = [_f(c.get("end"), None) for c in ns.get("conns") or [] if not str(c.get("kind") or "").startswith("mark:")]
+    ends = [e for e in ends if e is not None]
+    if ends:
+        return max(ends)
+    if ns.get("conns"):
+        return _f(ns.get("start"), 0)
+    return _f(ns.get("end"), 0)
+
+
+def _session_last(s):
+    last = s["last"]
+    for ns in s["nas"]:
+        last = max(last, _nas_activity_end(ns))
+    for e in s["events"]:
+        last = max(last, _ev_t(e))
+    for m in s.get("marks") or []:
+        last = max(last, m)
+    return last
+
+
+def _transfer_span(s, res, now):
+    """(start, end, ongoing, state) of the rsync transfer inside the session. state: none/done/failed/running."""
+    evs = s["events"]
+    starts, ends_ok, ends_fail = [], [], []
+    for e in evs:
+        st = e.get("step") or ""
+        if st == "rsync_start":
+            starts.append(_ev_t(e))
+        elif st == "rsync_ok":
+            ends_ok.append(_ev_t(e))
+        elif st == "rsync_fail":
+            ends_fail.append(_ev_t(e))
+    for mt, lb in s.get("smarks") or []:
+        if lb == "push-start":
+            starts.append(mt)
+        elif lb == "push-finish":
+            ends_ok.append(mt)
+    nas_running = False
+    nas_bad_end = []
+    nas_ok_end = []
+    for ns in s["nas"]:
+        starts.append(_f(ns.get("start"), 0))
+        stt = ns.get("status") or ""
+        if stt == "running":
+            nas_running = True
+        elif stt == "ok":
+            nas_ok_end.append(_nas_activity_end(ns))
+        else:
+            nas_bad_end.append(_nas_activity_end(ns))
+    starts = [x for x in starts if x]
+    if not starts:
+        return None, None, False, "none"
+    t0 = min(starts)
+    outcome = res.get("outcome")
+    last_ok = max(ends_ok + nas_ok_end) if (ends_ok or nas_ok_end) else None
+    last_fail = max(ends_fail) if ends_fail else None
+    if nas_running and res.get("ongoing"):
+        return t0, None, True, "running"
+    if last_fail is not None and (last_ok is None or last_fail > last_ok) and outcome != "success":
+        return t0, last_fail, False, "failed"
+    if outcome == "live" and not (last_ok or nas_bad_end or last_fail) and (starts or nas_running):
+        if res.get("rsync", {}).get("status") == "running":
+            return t0, None, True, "running"
+    cands = []
+    if last_ok is not None:
+        cands.append(last_ok)
+    if nas_bad_end:
+        cands.append(max(nas_bad_end))
+    if last_fail is not None:
+        cands.append(last_fail)
+    # a Wi-Fi drop ends a transfer that never reported its end
+    wd = [_ev_t(e) for e in evs if _is_wifi_down(e) and _ev_t(e) >= t0]
+    if not cands:
+        if outcome == "live":
+            return t0, None, True, "running"
+        if wd:
+            cands.append(min(wd))
+        else:
+            cands.append(_session_last(s))
+    t1 = max(cands)
+    # the Server transfer record may close after rsync already finished/failed on the Pi: freeze at the Pi result
+    if last_fail is not None and outcome == "failed" and res.get("failed_stage") == "rsync":
+        t1 = last_fail
+    elif ends_ok and outcome == "success":
+        t1 = max(ends_ok)
+    state = "failed" if (outcome in ("failed", "pending") or (last_fail is not None and (last_ok is None or last_fail > last_ok))) else "done"
+    return t0, max(t0, t1), False, state
+
+
+def _final_wifi_down(s):
+    """Timestamp of a Wi-Fi disconnect that ended the session (no reconnect afterwards inside it)."""
+    evs = s["events"]
+    downs = [e for e in evs if _is_wifi_down(e)]
+    if not downs:
+        return None, None
+    last = downs[-1]
+    t = _ev_t(last)
+    if s.get("wifi_recovered_after"):
+        return None, None
+    later = [e for e in evs if _ev_t(e) > t + 1 and ((e.get("step") or "") in CONNECT_STEPS + ("rsync_start",))]
+    later_nas = [ns for ns in s["nas"] if _f(ns.get("start"), 0) > t + 1]
+    if later or later_nas:
+        return None, None
+    return t, last
+
+
+def _boot_evidence(nxt):
+    """Boot / sleep evidence reported by the Pi for the reconnect that follows a session."""
+    if nxt is None:
+        return None
+    for e in nxt["events"]:
+        st = e.get("step") or ""
+        meta = e.get("meta") if isinstance(e.get("meta"), dict) else {}
+        if st == "pi_boot":
+            return {"kind": "boot", "power_loss": meta.get("power_loss"), "clean": meta.get("prev_clean_shutdown")}
+        if st == "daemon_start" and (meta.get("reason") == "daemon_restart"):
+            return {"kind": "daemon_restart"}
+    for e in nxt["events"]:
+        if (e.get("step") or "") in ("pi_sleep", "power_off"):
+            return {"kind": "sleep"}
+    # pi_sleep is stamped at the previous session's last persisted time, so it may sit in the previous session
+    return None
+
+
+def _sleep_in(s):
+    return any((e.get("step") or "") in ("pi_sleep", "power_off") for e in s["events"])
+
+
+def _gap_for(gaps, s_start, s_last, next_start, now):
+    best = None
+    hi = next_start if next_start is not None else now + 1
+    for g in gaps or []:
+        off = _f(g.get("offline_ts"))
+        if off is None:
+            continue
+        if s_start - 5 <= off <= hi + 5 and off >= s_start - 5:
+            if best is None or off > _f(best.get("offline_ts"), 0):
+                best = g
+    return best
+
+
+def _add_durations(sessions, results, daemon_connected, daemon_status, gaps, now):
+    """Attach wifi_* / transfer_* / disconnect_* fields to each summarized session (results newest first)."""
+    n = len(sessions)
+    ds = daemon_status or {}
+    for i, s in enumerate(sessions):
+        # a Wi-Fi drop followed quickly by Wi-Fi back (next session starts soon, no reboot in between) is a blip
+        s["wifi_recovered_after"] = False
+        wd, _ = _final_wifi_down(s)
+        if wd is not None and i + 1 < n:
+            nx = sessions[i + 1]
+            first_conn = [e for e in nx["events"] if (e.get("step") or "") == "ssid_connected"]
+            reboot = any((e.get("step") or "") in BOOT_STEPS for e in nx["events"])
+            if first_conn and not reboot and 0 <= _ev_t(first_conn[0]) - wd <= WIFI_BLIP_SEC:
+                s["wifi_recovered_after"] = True
+    for i, s in enumerate(sessions):
+        res = results[i]
+        nxt = sessions[i + 1] if i + 1 < n else None
+        is_last = nxt is None
+        s_last = _session_last(s)
+        ongoing = bool(res.get("ongoing"))
+
+        # ---- transfer span
+        t0, t1, t_on, t_state = _transfer_span(s, res, now)
+        if t0 is None:
+            res.update({"transfer_start_ts": None, "transfer_end_ts": None, "transfer_duration_sec": None,
+                        "transfer_ongoing": False, "transfer_span_state": "none"})
+        else:
+            t_end_calc = now if t_on else t1
+            res.update({"transfer_start_ts": t0, "transfer_end_ts": None if t_on else t1,
+                        "transfer_duration_sec": max(0, int(round(t_end_calc - t0))),
+                        "transfer_ongoing": bool(t_on), "transfer_span_state": t_state})
+
+        # ---- Wi-Fi span and disconnect
+        w0 = s["start"]
+        wd_ts, wd_ev = _final_wifi_down(s)
+        next_start = nxt["start"] if nxt is not None else None
+        g = _gap_for(gaps, w0, s_last, next_start, now)
+        disc_ts = None
+        reason = source = None
+        code = None
+        w_on = False
+        link_note = None
+        if wd_ts is not None:
+            disc_ts, code, source = wd_ts, "wifi", "pi"
+        else:
+            boot = _boot_evidence(nxt)
+            if boot is None and _sleep_in(s):
+                boot = {"kind": "sleep"}
+            if boot is None and g is not None and g.get("prev_boot_id") and g.get("boot_id"):
+                if g.get("prev_boot_id") != g.get("boot_id"):
+                    boot = {"kind": "boot", "power_loss": g.get("power_loss")}
+                else:
+                    boot = {"kind": "same_boot"}
+            if boot is None and nxt is not None:
+                # boot evidence can arrive with the reconnect session's first events; also accept a pi_boot a bit later
+                for sj in sessions[i + 1:i + 3]:
+                    b2 = _boot_evidence(sj)
+                    if b2 and b2.get("kind") == "boot" and sj["start"] - (next_start or sj["start"]) <= REBOOT_NEAR:
+                        boot = b2
+                        break
+            if ongoing:
+                w_on = True
+            elif is_last and daemon_connected:
+                # daemon link is up: the session is still connected even if it is not flagged ongoing
+                w_on = True
+            if w_on:
+                code, source = "online", "server"
+            elif boot is not None and boot.get("kind") in ("boot", "sleep"):
+                if boot.get("kind") == "sleep":
+                    code = "power_loss"
+                elif boot.get("power_loss") is False or boot.get("clean") is True:
+                    code = "clean_reboot"
+                elif boot.get("power_loss") is True:
+                    code = "power_loss"
+                else:
+                    code = "reboot"
+                source = "pi" if boot.get("kind") != "boot" or boot.get("power_loss") is not None or nxt is None else "server"
+                if g is not None and not g.get("open"):
+                    source = source or "server"
+            if not w_on and code is None:
+                if is_last and daemon_connected is False:
+                    code = None  # inferred below
+                elif nxt is not None:
+                    code = None
+            # disconnect time
+            if not w_on:
+                if g is not None:
+                    disc_ts = _f(g.get("offline_ts"))
+                if disc_ts is None:
+                    disc_ts = s_last
+                if code is None:
+                    if boot is not None and boot.get("kind") in ("daemon_restart", "same_boot"):
+                        code, source = "server_link", "server"
+                    elif is_last and daemon_connected is False or (nxt is not None):
+                        tr_state = res.get("transfer_span_state")
+                        active = tr_state == "running" or (t0 is not None and t1 is not None and disc_ts is not None
+                                                        and t1 >= disc_ts - 90 and tr_state != "done")
+                        if t0 is not None and tr_state == "running":
+                            active = True
+                        if active and res.get("outcome") not in ("failed",):
+                            code = "inferred_active"
+                        elif t0 is None:
+                            code = "inferred_idle"
+                        elif tr_state == "done" and res.get("outcome") == "success":
+                            code = "inferred_done"
+                        elif res.get("outcome") in ("failed", "pending") or tr_state == "failed":
+                            code = "inferred_failed"
+                        else:
+                            code = "inferred_done" if tr_state == "done" else "inferred_idle"
+                        source = "server"
+                        if nxt is not None and boot is None and code == "inferred_idle":
+                            # reconnected, but nothing told us why the previous link ended
+                            code = "reconnected"
+                    else:
+                        code, source = "ended", "server"
+        if w_on:
+            w_end = now
+        else:
+            w_end = disc_ts if disc_ts is not None else s_last
+            if w_end < w0:
+                w_end = w0
+        res.update({
+            "wifi_start_ts": w0,
+            "wifi_end_ts": None if w_on else w_end,
+            "wifi_duration_sec": max(0, int(round(w_end - w0))),
+            "wifi_ongoing": bool(w_on),
+            "disconnect_ts": None if w_on else disc_ts,
+            "disconnect_reason_code": code,
+            "disconnect_reason": DISC_ZH.get(code, DISC_ZH["ended"]),
+            "disconnect_source": source,
+            "disconnect_confirmed": source == "pi" or code in ("wifi", "power_loss", "clean_reboot", "reboot"),
+        })
+        if (nxt is not None and code in ("inferred_done", "inferred_failed", "inferred_idle", "inferred_active")
+                and disc_ts is not None and nxt["start"] > disc_ts + 1):
+            res["disconnect_reason"] = {
+                "inferred_done": "傳輸結束後離線，之後已重新連線（斷線原因未確認）",
+                "inferred_failed": "傳輸中斷後離線，之後已重新連線（斷線原因未確認）",
+                "inferred_active": "連線中斷，之後已重新連線（原因未確認）",
+                "inferred_idle": "離線後已重新連線（斷線原因未確認）",
+            }[code]
+        if s.get("wifi_recovered_after"):
+            res["wifi_blip"] = True
+        if wd_ev is not None:
+            det = _ev_reason(wd_ev)
+            if det:
+                res["disconnect_detail"] = det[:200]
+        if s.get("backfill_wifi_down"):
+            res["disconnect_backfilled"] = True
+        if link_note:
+            res["disconnect_note"] = link_note
+    return results
