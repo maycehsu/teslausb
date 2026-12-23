@@ -153,6 +153,19 @@ def build_sessions(events, nas_sessions=None, marks=None, daemon_connected=None,
     if cur is not None:
         sessions.append(cur)
 
+    # a "session" made only of periodic Wi-Fi signal samples (no milestone, no NAS transfer)
+    # is not a connection session: fold it into the previous session when close in time, else drop it
+    cleaned = []
+    for sx in sessions:
+        only_rssi = (not sx["nas"]) and sx["events"] and all((e.get("step") or "") == "wifi_rssi_update" for e in sx["events"])
+        if only_rssi:
+            if cleaned and sx["start"] - cleaned[-1]["last"] <= 3 * gap:
+                cleaned[-1]["events"].extend(sx["events"])
+                cleaned[-1]["last"] = max(cleaned[-1]["last"], sx["last"])
+            continue
+        cleaned.append(sx)
+    sessions = cleaned
+
     # disconnect mark (Pi finished archiving) -> belongs to the session covering / just before it
     mk = _f((marks or {}).get("disconnect"))
     if mk is not None:

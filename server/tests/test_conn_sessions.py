@@ -191,7 +191,8 @@ class LiveSessionDaemonStatusTest(unittest.TestCase):
 
 
     def no_transfer_live(self, ds, dc=True):
-        evs = [ev(3000, "wifi_rssi_update", tier="advanced", ssid="Green_B2", rssi_dbm=-75)]
+        evs = [ev(2995, "ssid_connected", ssid="Green_B2", rssi_dbm=-75),
+               ev(3000, "wifi_rssi_update", tier="advanced", ssid="Green_B2", rssi_dbm=-75)]
         return CS.build_sessions(evs, [], {}, daemon_connected=dc, now=T0 + 3060, daemon_status=ds)[0]
 
     def test_live_no_transfer_tailscale_unknown_is_not_marked_ok(self):
@@ -300,6 +301,13 @@ class WifiBarTest(unittest.TestCase):
         self.assertIn("width:50%", h)
         self.assertIn("單次掃描", h)
         self.assertIn("連不上", h)
+
+    def test_lone_rssi_sample_after_gap_does_not_open_session(self):
+        evs = [ev(3000, "wifi_rssi_update", tier="advanced", ssid="Green_B2", rssi_dbm=-75),
+               ev(3310, "wifi_rssi_update", tier="advanced", ssid="Green_B2", rssi_dbm=-76)]
+        ss = CS.build_sessions(evs, [nas(2990, 3080, 0, 0)], {}, daemon_connected=False, now=T0 + 9000)
+        self.assertEqual(len(ss), 1)
+        self.assertEqual(ss[0]["status_title"], "無檔案待傳")
 
 
 if __name__ == "__main__":
