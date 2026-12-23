@@ -259,6 +259,13 @@ def _summarize(s, idx, n, nxt, daemon_connected, now, gap, daemon_status=None):
     # ---- transfer summary
     files = sum(int(ns.get("files") or 0) for ns in s["nas"])
     nbytes = sum(int(ns.get("bytes") or 0) for ns in s["nas"])
+    spd_b = sum(float(ns.get("sb") or 0) for ns in s["nas"])
+    spd_ms = sum(float(ns.get("sms") or 0) for ns in s["nas"])
+    if spd_b > 0 and spd_ms > 0:
+        avg_bps = spd_b / (spd_ms / 1000.0)
+    else:
+        xdur = sum(max(0.0, _f(ns.get("end"), 0) - _f(ns.get("start"), 0)) for ns in s["nas"] if int(ns.get("files") or 0) > 0)
+        avg_bps = (nbytes / xdur) if (nbytes > 0 and xdur > 0) else None
     nas_statuses = [ns.get("status") or "" for ns in s["nas"]]
     transfer_running = any(st == "running" for st in nas_statuses)
     transfer_bad = any(st in ("interrupted", "lost-end") or st.startswith("error(") for st in nas_statuses)
@@ -384,6 +391,15 @@ def _summarize(s, idx, n, nxt, daemon_connected, now, gap, daemon_status=None):
 
     end_ts = None if ongoing else end
     dur_to = now if ongoing else end
+    res = _build_result(s, start, end, end_ts, dur_to, ongoing, wifi_stage, ts_stage, nas_ok, nas_failed, st,
+                        files, nbytes, tsum, tstate, nas_statuses, label, code, kind, tl)
+    res["transfer"]["avg_bps"] = avg_bps
+    res.update(_classify_outcome(s, res, daemon_status))
+    return res
+
+
+def _build_result(s, start, end, end_ts, dur_to, ongoing, wifi_stage, ts_stage, nas_ok, nas_failed, st,
+                  files, nbytes, tsum, tstate, nas_statuses, label, code, kind, tl):
     return {
         "id": "s%d" % int(start),
         "start_ts": start,
@@ -395,12 +411,138 @@ def _summarize(s, idx, n, nxt, daemon_connected, now, gap, daemon_status=None):
         "tailscale": ts_stage,
         "nas": {"status": st(nas_ok, nas_failed)},
         "transfer": {"files": files, "bytes": nbytes, "summary": tsum, "state": tstate,
-                     "nas_sessions": len(s["nas"]), "statuses": nas_statuses},
+                     "nas_sessions": len(s["nas"]), "statuses": nas_statuses,
+                     "avg_bps": None},
         "end_reason": label,
         "end_reason_code": code,
         "end_reason_kind": kind,
         "events": tl,
     }
+
+
+
+STAGE_ZH = {"wifi": "Wi-Fi", "tailscale": "Tailscale", "nas": "NAS", "transfer": "傳輸"}
+FAIL_TITLE = {"wifi": "Wi-Fi 連線失敗", "tailscale": "Tailscale 連線失敗",
+              "nas": "NAS 連線失敗", "transfer": "傳輸中斷"}
+
+
+def _ev_reason(e):
+    if e is None:
+        return ""
+    parts = []
+    for k in ("error", "detail"):
+        v = e.get(k)
+        if v and str(v) not in parts:
+            parts.append(str(v).strip())
+    return " · ".join(parts)[:300]
+
+
+def _stage_of_error(e):
+    """Which connection stage an error/disconnect event belongs to, else None."""
+    step = e.get("step") or ""
+    if step in DISC_MAP and DISC_MAP[step] != "sleep":
+        return DISC_MAP[step]
+    if step == "error":
+        return LEGACY_ERR.get(e.get("failed_step") or "") or ("wifi" if e.get("failed_step") == "ssid_scan" else None)
+    return None
+
+
+def _classify_outcome(s, res, daemon_status):
+    """Decide the single overall status of a session.
+
+    A stage counts as failed only if it failed and the failure was not recovered
+    before the session ended, and transfer did not complete cleanly afterwards.
+    """
+    evs = s["events"]
+    ongoing = res["ongoing"]
+    tr = res["transfer"]
+    statuses = tr.get("statuses") or []
+    transfer_bad = any(st in ("interrupted", "lost-end", "stalled") or str(st).startswith("error(") for st in statuses)
+    transfer_ok = bool(s["nas"]) and not transfer_bad and all(st in ("ok", "running") for st in statuses)
+    reached_nas = res["nas"]["status"] == "ok"
+
+    # last unrecovered failure per stage (recovered by a later connected event of that stage or a later stage)
+    order = {"wifi": 0, "tailscale": 1, "nas": 2}
+    recover_steps = {"wifi": ("ssid_connected", "tailscale_connected", "nas_connected"),
+                     "tailscale": ("tailscale_connected", "nas_connected"),
+                     "nas": ("nas_connected",)}
+    fails = {}
+    for i, e in enumerate(evs):
+        stg = _stage_of_error(e)
+        if stg:
+            fails[stg] = e
+        step = e.get("step") or ""
+        for stg2 in list(fails):
+            if step in recover_steps[stg2] and not (stg == stg2):
+                fails.pop(stg2, None)
+        if step == "ssid_connected":
+            fails.pop("wifi", None)
+
+    failed_stage = None
+    reason = ""
+    if transfer_bad:
+        # transfer started but broke: blame the stage that failed and stayed failed, else transfer itself
+        cand = [k for k in ("wifi", "tailscale", "nas") if k in fails]
+        failed_stage = cand[0] if cand else "transfer"
+        bad_ns = [ns for ns in s["nas"] if (ns.get("status") or "") != "ok"]
+        reason = _ev_reason(fails.get(failed_stage)) if cand else ""
+        if not reason:
+            reason = "傳輸%s" % {"interrupted": "中斷", "lost-end": "中斷（未收到結束紀錄）", "stalled": "停滯"}.get(
+                (bad_ns[-1].get("status") if bad_ns else ""), "發生錯誤")
+    elif not transfer_ok and not ongoing:
+        if fails:
+            # earliest stage that failed and never recovered blocked the later ones
+            failed_stage = sorted(fails, key=lambda k: order[k])[0]
+            reason = _ev_reason(fails[failed_stage])
+        elif not reached_nas:
+            if res["wifi"]["status"] == "fail":
+                failed_stage = "wifi"
+            elif res["tailscale"]["status"] == "fail":
+                failed_stage = "tailscale"
+            elif res["nas"]["status"] == "fail":
+                failed_stage = "nas"
+            if failed_stage:
+                reason = ""
+    if failed_stage and not reason:
+        reason = {"wifi": "Wi-Fi 未能連上或中途斷線", "tailscale": "Tailscale 未能建立連線",
+                  "nas": "無法連上 NAS", "transfer": "傳輸中斷"}[failed_stage]
+
+    succeeded = (transfer_ok or (reached_nas and not transfer_bad)) and not failed_stage
+    if ongoing and not failed_stage:
+        succeeded = True
+
+    # stages: a clean success means every stage worked, even if its milestone was not logged in this window
+    if succeeded:
+        res["wifi"]["status"] = "ok"
+        res["nas"]["status"] = "ok"
+        live_ts_off = ongoing and (daemon_status or {}).get("tailscale_online") is False
+        if res["tailscale"]["status"] != "fail" and not live_ts_off:
+            # historical success: the NAS transfer itself ran over Tailscale.
+            # live: only trust the daemon's own Tailscale check when no transfer proves it.
+            if not ongoing or transfer_ok or (daemon_status or {}).get("tailscale_online") is True \
+                    or res["tailscale"]["status"] == "ok":
+                res["tailscale"]["status"] = "ok"
+        if failed_stage is None:
+            for k in ("wifi", "tailscale", "nas"):
+                if res[k]["status"] == "fail":
+                    res[k]["status"] = "ok"
+    if failed_stage in ("wifi", "tailscale", "nas"):
+        res[failed_stage]["status"] = "fail"
+
+    if failed_stage:
+        outcome, title, kind = "failed", FAIL_TITLE[failed_stage], ("warn" if failed_stage == "wifi" else "bad")
+    elif ongoing:
+        outcome, title, kind = "live", "連線中", "ok"
+    elif succeeded:
+        outcome = "success"
+        title = "傳輸完成" if int(tr.get("files") or 0) > 0 else "無檔案待傳"
+        kind = "ok"
+    else:
+        outcome, title, kind = "ended", "已結束", "off"
+    return {"outcome": outcome, "status_title": title, "status_kind": kind,
+            "failed_stage": failed_stage,
+            "failed_stage_label": STAGE_ZH.get(failed_stage) if failed_stage else None,
+            "failure_reason": reason if failed_stage else None}
 
 
 def collect(ctrl, data, level="all", limit=50, now=None):

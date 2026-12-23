@@ -2516,8 +2516,11 @@ def diagnostics_html(data, ctrl, level="basic"):
 
 HELP_DIAG = ("<h3>5 步驟</h3><ol><li>掃描 SSID（含訊號強度）</li><li>連上 Wi-Fi</li><li>連上 Tailscale</li><li>連上 NAS</li><li>錯誤：標示失敗的步驟</li></ol>"
              "<p><b>基本</b>只列出主要步驟；<b>進階</b>另外包含訊號更新、掃描明細、重試等完整明細。</p>"
-             "<h3>連線階段（基本）</h3><p>每次 Pi 連線算一個階段。新階段從斷線、休眠或超過 5 分鐘沒有活動後的下一次連線開始。卡片顯示時間、結束原因、Wi-Fi → Tailscale → NAS 三階段結果與傳輸摘要；點卡片展開事件時間軸。</p>"
+             "<h3>連線階段（基本）</h3><p>每次 Pi 連線算一個階段。新階段從斷線、休眠或超過 5 分鐘沒有活動後的下一次連線開始。卡片顯示整體連線結果、時間、Wi-Fi 與傳輸摘要；點卡片看細節與事件時間軸。</p>"
              "<p>結束原因：<b>連線中</b>目前仍連線；<b>同步完成</b>正常結束且有傳檔；<b>無檔案待傳</b>正常結束且沒有檔案；<b>Wi-Fi 斷線（車子移動）</b>Pi 仍開著但 Wi-Fi 斷了；<b>Tailscale 問題</b>／<b>NAS 問題</b>該階段失敗或中途斷線；<b>Pi 休眠／斷電</b>車子休眠或斷電；<b>傳輸中斷</b>上傳途中中斷且沒有更明確的原因。</p>"
+             "<h3>時間條</h3><p>連線階段卡片的橫條：<b>長度</b>代表連線時長（相對於清單中最長的階段），<b>顏色</b>代表傳輸速度：<b>綠</b>高速（≥ 2 MB/s）、<b>藍</b>中速（0.5～2 MB/s）、<b>橘</b>低速（＜ 0.5 MB/s）、<b>灰藍</b>無檔案待傳、<b>紅</b>某個連線階段失敗或傳輸中斷。</p>"
+             "<p>Wi-Fi 訊號紀錄卡片的橫條：<b>長度</b>代表連上區間的時長（掃描紀錄為最短），<b>顏色</b>代表訊號強度：<b>綠</b>強（≥ -65 dBm）、<b>藍</b>中等（-66～-75 dBm）、<b>橘</b>弱（-76～-84 dBm）、<b>紅</b>很弱（≤ -85 dBm）或掃到但連不上、<b>灰藍</b>無訊號資料。</p>"
+             "<h3>連線結果</h3><p>每張連線階段卡片只顯示一個整體結果：<b>連線中</b>、<b>傳輸完成</b>、<b>無檔案待傳</b>；只有某個階段失敗且因此無法開始傳輸或中斷傳輸時，才顯示 <b>Wi-Fi 連線失敗</b>／<b>Tailscale 連線失敗</b>／<b>NAS 連線失敗</b>／<b>傳輸中斷</b>，點卡片可看失敗階段與原因。上方可切換 <b>今天</b>、<b>近 7 日</b>、<b>全部</b>，摘要數字會一起更新。</p>"
              "<h3>Wi-Fi 訊號紀錄</h3><p>只列出三種：<b>連上區間</b>（連上某個 Wi-Fi 的起訖時間、時長與訊號）、<b>掃到設定 SSID</b>（掃到已設定的 Wi-Fi）、<b>掃到但連不上</b>（掃到已設定的 Wi-Fi 但沒有連上）。沒有掃到已設定 Wi-Fi 的掃描不列出。設定的 SSID 預設為 Pi 曾經連上的 SSID，也可用伺服器環境變數 CONFIGURED_SSIDS 指定。</p><p>連線階段與 Wi-Fi 紀錄預設只顯示最近 5 筆，其餘在「顯示更早的紀錄」展開。</p><p>Pi 每 15 秒檢查一次 Wi-Fi，SSID 或 NAS 連線狀態改變時記一筆，平常每 5 分鐘記一次；紀錄在 Pi 下次連上 NAS 時帶回。時間是 Pi 的時鐘。</p>")
 
 
@@ -2965,55 +2968,54 @@ def session_cards_html(sessions):
     if not sessions:
         return "<div class='panel muted' style='padding:16px'>尚無連線階段</div>"
     cards = []
+    max_dur = max([int(x.get("duration_sec") or 0) for x in sessions] or [0])
     for s in sessions:
         w = s["wifi"]
-        kind = s.get("end_reason_kind") or "off"
+        outcome = s.get("outcome") or ("live" if s.get("ongoing") else "ended")
+        kind = s.get("status_kind") or s.get("end_reason_kind") or "off"
         tone, ic = _KIND_ICON.get(kind, ("grey", "clock"))
-        if s.get("ongoing"):
+        if outcome == "live":
             tone, ic = "green", "pulse"
-        reason = s.get("end_reason") or "已結束"
+        title = s.get("status_title") or s.get("end_reason") or "已結束"
+        failed = outcome == "failed"
         ssid = w.get("ssid") or ""
         rssi = w.get("rssi_dbm")
         tr = s.get("transfer") or {}
         tstate = tr.get("state") or ""
-        tcls = {"files": "ok", "none": "ok"}.get(tstate, "")
-        if kind in ("bad",) and tstate == "files" and s.get("end_reason_code") == "transfer_interrupted":
-            tcls = "fail"
-        if s.get("end_reason_code") == "transfer_interrupted":
-            tcls = "fail"
-        pipe = []
-        for label, stt in ((("Wi-Fi" + (" %d" % int(rssi) if rssi is not None and w.get("status") == "ok" else "")), w.get("status")),
-                           ("Tailscale", (s.get("tailscale") or {}).get("status")),
-                           ("NAS", (s.get("nas") or {}).get("status")),
-                           ("傳輸", {"files": "ok", "none": "ok"}.get(tstate, "none") if tcls != "fail" else "fail")):
-            pipe.append("<div class='sg %s'><i></i><span>%s</span></div>" % (_stage_cls(stt), esc(label)))
-        bad = "1" if kind in ("warn", "bad") else "0"
+        bad = "1" if failed else "0"
+        files = int(tr.get("files") or 0)
+        nbytes = int(tr.get("bytes") or 0)
         # ---- detail template
         d = ["<div class='dv-hero'><span class='ib %s'>%s</span><div><b>%s</b><span>%s · %s</span></div></div>" % (
-            tone, _isvg(GI[ic]), esc(reason), esc(_full_range(s)), esc(_dur_zh(s.get("duration_sec"))))]
+            tone, _isvg(GI[ic]), esc(title), esc(_full_range(s)), esc(_dur_zh(s.get("duration_sec"))))]
         d.append("<div class='dv-sec'>資訊</div><div class='dv-card'>")
+        if failed:
+            fkind = "warn" if kind == "warn" else "bad"
+            d.append(_info_row("alert", "orange" if fkind == "warn" else "red", "連線結果", "失敗", fkind))
+            d.append(_info_row("alert", "orange" if fkind == "warn" else "red", "失敗階段",
+                               s.get("failed_stage_label") or "—", fkind))
+            d.append(_info_row("alert", "orange" if fkind == "warn" else "red", "失敗原因",
+                               s.get("failure_reason") or "—", fkind))
+        else:
+            d.append(_info_row("pulse" if outcome == "live" else "check", "green" if outcome in ("live", "success") else "grey",
+                               "連線結果", "連線中" if outcome == "live" else ("成功" if outcome == "success" else "已結束"),
+                               "ok" if outcome in ("live", "success") else "off"))
         d.append(_info_row("clock", "blue", "時間區間", "%s（%s）" % (_full_range(s), _dur_zh(s.get("duration_sec")))))
         wsz = ssid or "—"
         if rssi is not None:
             wsz += " · %d dBm" % int(rssi)
-        wc = {"ok": "ok", "fail": "bad"}.get(w.get("status"), "off")
-        d.append(_info_row("wifi", "blue" if wc == "ok" else ("red" if wc == "bad" else "grey"), "Wi-Fi",
-                           "%s · %s" % (wsz, _STAGE_ZH.get(w.get("status"), "未知")), wc))
-        for key, lab in (("tailscale", "Tailscale"), ("nas", "NAS")):
-            stt = (s.get(key) or {}).get("status")
-            c = {"ok": "ok", "fail": "bad"}.get(stt, "off")
-            d.append(_info_row("link" if key == "tailscale" else "disk", "blue" if c == "ok" else ("red" if c == "bad" else "grey"),
-                               lab, _STAGE_ZH.get(stt, "未知"), c))
+        d.append(_info_row("wifi", "blue" if ssid else "grey", "Wi-Fi", wsz))
         d.append(_info_row("files", "green" if tstate == "files" else "grey", "傳輸", tr.get("summary") or "—"))
-        d.append(_info_row("alert" if bad == "1" else "check", tone, "結束／中斷原因", reason,
-                           {"ok": "ok", "warn": "warn", "bad": "bad"}.get(kind, "off")))
+        if not failed and s.get("end_reason") and s.get("end_reason") not in (title, "連線中"):
+            d.append(_info_row("clock", "grey", "結束方式", s.get("end_reason"), "off"))
         d.append("</div>")
-        files = int(tr.get("files") or 0)
-        nbytes = tr.get("bytes") or 0
         d.append("<div class='dv-sec'>統計</div><div class='stat-card'><div class='stat-grid'>")
         d.append(_stile("clock", "blue", _dur_zh(s.get("duration_sec")), "連線時長"))
         d.append(_stile("files", "green", "%d 檔" % files, "傳輸檔案"))
-        d.append(_stile("sync", "orange", R.hb(nbytes) if nbytes else "0 MB", "傳輸資料量"))
+        if files > 0 and tr.get("avg_bps"):
+            d.append(_stile("sync", "orange", _speed_txt(tr.get("avg_bps")), "平均傳輸速度"))
+        else:
+            d.append(_stile("sync", "orange", R.hb(nbytes) if nbytes else "0 MB", "傳輸資料量"))
         d.append(_stile("wifi", "blue" if rssi is not None else "grey", ("%d dBm" % int(rssi)) if rssi is not None else "—", "Wi-Fi 訊號"))
         d.append("</div></div>")
         tl = []
@@ -3036,21 +3038,95 @@ def session_cards_html(sessions):
         d.append("<details class='dv-raw'><summary>詳細時間軸與原始紀錄（%d）</summary><div class='sc-tl'>%s</div></details>" % (
             len(tl), "".join(tl) or "<div class='muted'>無事件</div>"))
         sub = _full_range(s) + " · " + _dur_zh(s.get("duration_sec"))
+        wifi_txt = ssid or "Wi-Fi"
+        if ssid and rssi is not None:
+            wifi_txt += " · %d dBm" % int(rssi)
+        fail_line = _session_bar(s, max_dur)
+        fail_txt = ""
+        if failed:
+            fail_txt = "<div class='rc-line rc-fail %s'><span>%s</span></div>" % (
+                "warn" if kind == "warn" else "bad",
+                esc("%s：%s" % (s.get("failed_stage_label") or "失敗", s.get("failure_reason") or "原因未記錄")))
         cards.append(
-            "<div class='scard%s' role='button' tabindex='0' data-detail='session' data-dv-title='連線詳情' data-rec='s' data-ts='%d' data-bad='%s'>"
+            "<div class='scard%s' role='button' tabindex='0' data-detail='session' data-dv-title='連線詳情' data-rec='s' data-ts='%d' data-bad='%s'"
+            " data-outcome='%s' data-files='%d' data-bytes='%d'>"
             "<div class='rc-top'><span class='ib %s'>%s</span><div class='rc-h'><div class='rc-title'>%s</div><div class='rc-sub'>%s</div></div>"
             "<span class='rc-time'>%s</span></div>"
-            "<div class='pipe4'>%s</div>"
+            "%s"
             "<div class='rc-stats'><span>%s%s</span><span>%s%s</span><span>%s%s</span></div>"
             "<template class='dtpl'>%s</template></div>" % (
-                " live" if s.get("ongoing") else "", int(s["start_ts"]), bad,
-                tone, _isvg(GI[ic]), esc(reason), esc(sub), esc(_md_hm(s["start_ts"])),
-                "".join(pipe),
-                _isvg(GI["wifi"]), esc(ssid or "Wi-Fi"),
+                " live" if s.get("ongoing") else "", int(s["start_ts"]), bad, esc(outcome), files, nbytes,
+                tone, _isvg(GI[ic]), esc(title), esc(sub), esc(_md_hm(s["start_ts"])),
+                fail_line + fail_txt,
+                _isvg(GI["wifi"]), esc(wifi_txt),
                 _isvg(GI["files"]), esc(tr.get("summary") or "—"),
                 _isvg(GI["clock"]), esc(_dur_zh(s.get("duration_sec"))),
                 "".join(d)))
     return "<div id='connlog-panel'>" + fold_older(cards, "scards") + "</div>"
+
+
+MB_ = 1048576.0
+
+
+def _bar_pct(dur, max_dur):
+    if not max_dur or max_dur <= 0:
+        return 10
+    return int(max(10, min(100, round(float(dur or 0) / float(max_dur) * 100))))
+
+
+def _speed_txt(bps):
+    if not bps:
+        return "—"
+    mb = bps / MB_
+    if mb >= 1:
+        return "%.1f MB/s" % mb
+    return "%.0f KB/s" % (bps / 1024.0)
+
+
+def _session_bar(s, max_dur):
+    tr = s.get("transfer") or {}
+    files = int(tr.get("files") or 0)
+    nbytes = int(tr.get("bytes") or 0)
+    bps = tr.get("avg_bps")
+    if s.get("outcome") == "failed":
+        color, left = "#FF3B30", (s.get("failed_stage_label") or "") + "失敗" if s.get("failed_stage") != "transfer" else "傳輸中斷"
+    elif files > 0 and nbytes > 0:
+        mb = (bps or 0) / MB_
+        if not bps:
+            color = "#007AFF"
+        elif mb >= 2:
+            color = "#34C759"
+        elif mb >= 0.5:
+            color = "#007AFF"
+        else:
+            color = "#FF9500"
+        left = _speed_txt(bps) if bps else "已傳 %d 檔" % files
+    else:
+        color, left = "#B8C7D9", "無檔案待傳" if (tr.get("state") != "not_started") else "未傳輸"
+    pct = _bar_pct(s.get("duration_sec"), max_dur)
+    return ("<div class='tlbar'><span class='tl-l'>%s</span><span class='tl-track'><i style='width:%d%%;background:%s'></i></span>"
+            "<span class='tl-r'>%s</span></div>" % (esc(left), pct, color, esc(_dur_zh(s.get("duration_sec")))))
+
+
+def _wifi_bar(e, max_dur):
+    k = e["kind"]
+    rssi = e.get("rssi_avg")
+    if k == "scan_fail":
+        color, left = "#FF3B30", "連不上"
+    elif rssi is None:
+        color, left = "#B8C7D9", "—"
+    else:
+        r = float(rssi)
+        color = "#34C759" if r >= -65 else ("#007AFF" if r >= -75 else ("#FF9500" if r >= -84 else "#FF3B30"))
+        left = "%d dBm" % int(round(r))
+    if k == "connected":
+        pct = _bar_pct(e.get("duration_sec"), max_dur)
+        right = _dur_zh(e.get("duration_sec"))
+    else:
+        pct = 10
+        right = "單次掃描"
+    return ("<div class='tlbar'><span class='tl-l'>%s</span><span class='tl-track'><i style='width:%d%%;background:%s'></i></span>"
+            "<span class='tl-r'>%s</span></div>" % (esc(left), pct, color, esc(right)))
 
 
 def _sig_pct(rssi):
@@ -3063,6 +3139,7 @@ def wifi_entries_html(entries):
     if not entries:
         return "<div class='panel muted' style='padding:16px'>尚無 Wi-Fi 紀錄</div>"
     rows = []
+    max_dur = max([int(x.get("duration_sec") or 0) for x in entries if x["kind"] == "connected"] or [0])
     for e in entries:
         ssid = e.get("ssid") or ""
         k = e["kind"]
@@ -3076,7 +3153,7 @@ def wifi_entries_html(entries):
                 same = time.localtime(a)[:3] == time.localtime(b)[:3]
                 rng = "%s – %s" % (_md_hm(a), _hm(b) if same else _md_hm(b))
             tone, ic, title, kl = ("green", "wifi", "連上區間", "connected")
-            bar = "<div class='sigbar'><i style='width:%d%%'></i></div>" % _sig_pct(rssi)
+            bar = _wifi_bar(e, max_dur)
             line_l = rng
             line_r = _dur_zh(e.get("duration_sec"))
         else:
@@ -3085,7 +3162,7 @@ def wifi_entries_html(entries):
                 tone, ic, title = "red", "alert", "掃到但連不上"
             else:
                 tone, ic, title = "blue", "wifi", "掃到設定 SSID"
-            bar = "<div class='sigbar %s'><i style='width:%d%%'></i></div>" % ("bad" if k == "scan_fail" else "seen", _sig_pct(rssi))
+            bar = _wifi_bar(e, max_dur)
             line_l = rng
             line_r = ""
         if rssi is not None:
@@ -3108,12 +3185,12 @@ def wifi_entries_html(entries):
              _stile("files", "grey", "%d" % int(e.get("samples") or 0), "取樣數"),
              "</div></div>"]
         rows.append(
-            "<div class='wcard' role='button' tabindex='0' data-detail='wifi' data-dv-title='Wi-Fi 詳情' data-rec='w' data-ts='%d' data-bad='%s'>"
+            "<div class='wcard' role='button' tabindex='0' data-detail='wifi' data-dv-title='Wi-Fi 詳情' data-rec='w' data-ts='%d' data-bad='%s' data-kind='%s'>"
             "<div class='rc-top'><span class='ib %s'>%s</span><div class='rc-h'><div class='rc-title'>%s</div><div class='rc-sub'>%s</div></div>"
             "<span class='rc-time'>%s</span></div>%s"
             "<div class='rc-line'><span>%s</span><span class='muted'>%s</span></div>"
             "<template class='dtpl'>%s</template></div>" % (
-                int(e["start_ts"]), "1" if k == "scan_fail" else "0",
+                int(e["start_ts"]), "1" if k == "scan_fail" else "0", esc(k),
                 tone, _isvg(GI[ic]), esc(ssid), esc(title), esc(_md_hm(e["start_ts"])), bar,
                 esc(line_l), esc(" · ".join(x for x in (line_r, sig if rssi is not None else "") if x)),
                 "".join(d)))
@@ -3281,23 +3358,23 @@ def diagnostics_html(data, ctrl, level="basic"):
     if lvl == "basic":
         now = time.time()
         wk = [s for s in sessions if now - s["start_ts"] <= 7 * 86400]
-        ok_n = sum(1 for s in sessions if (s.get("end_reason_kind") == "ok"))
-        bad_n = sum(1 for s in sessions if s.get("end_reason_kind") in ("warn", "bad"))
+        ok_n = sum(1 for s in sessions if s.get("outcome") in ("success", "live") or (s.get("outcome") is None and s.get("end_reason_kind") == "ok"))
+        bad_n = sum(1 for s in sessions if s.get("outcome") == "failed")
         files = sum(int((s.get("transfer") or {}).get("files") or 0) for s in sessions)
         nbytes = sum(int((s.get("transfer") or {}).get("bytes") or 0) for s in sessions)
         conn_n = sum(1 for e in wentries if e["kind"] == "connected")
         h.append(
             "<div class='sumcard'><div class='segp' role='tablist'>"
-            "<button type='button' class='on' data-filter='all'>全部</button>"
-            "<button type='button' data-filter='week'>最近 7 天</button>"
-            "<button type='button' data-filter='bad'>異常</button></div>"
+            "<button type='button' data-filter='today'>今天</button>"
+            "<button type='button' data-filter='week'>近 7 日</button>"
+            "<button type='button' class='on' data-filter='all'>全部</button></div>"
             "<div class='mgrid'>"
-            "<div><div class='mv'>%d</div><div class='ml'>連線階段</div></div>"
-            "<div><div class='mv'>%d</div><div class='ml'>正常結束</div></div>"
-            "<div><div class='mv'>%d</div><div class='ml'>中斷／異常</div></div>"
-            "<div><div class='mv'>%d</div><div class='ml'>傳輸檔案</div></div>"
-            "<div><div class='mv'>%s</div><div class='ml'>傳輸資料量</div></div>"
-            "<div><div class='mv'>%d</div><div class='ml'>Wi-Fi 連上區間</div></div>"
+            "<div><div class='mv' data-metric='sessions'>%d</div><div class='ml'>連線階段</div></div>"
+            "<div><div class='mv' data-metric='ok'>%d</div><div class='ml'>正常結束</div></div>"
+            "<div><div class='mv' data-metric='bad'>%d</div><div class='ml'>失敗／中斷</div></div>"
+            "<div><div class='mv' data-metric='files'>%d</div><div class='ml'>傳輸檔案</div></div>"
+            "<div><div class='mv' data-metric='bytes'>%s</div><div class='ml'>傳輸資料量</div></div>"
+            "<div><div class='mv' data-metric='wifi'>%d</div><div class='ml'>Wi-Fi 連上區間</div></div>"
             "</div>"
             "<details class='dv-raw' id='pistate'><summary style='color:var(--accent)'>Pi 目前狀態與最近連線流程 ›</summary>%s</details>"
             "</div>" % (len(sessions), ok_n, bad_n, files, esc(R.hb(nbytes)), conn_n, _diag_state_html(data, ctrl)))

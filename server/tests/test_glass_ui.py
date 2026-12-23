@@ -70,7 +70,7 @@ class GlassPagesTest(PwaDashboardTest):
 
     def test_diagnostics_summary_filter_and_advanced_link(self):
         html = self.req("GET", "/diagnostics")[2].decode()
-        for needle in ("class='sumcard'", "data-filter='all'", "data-filter='week'", "data-filter='bad'",
+        for needle in ("class='sumcard'", "data-filter='all'", "data-filter='week'", "data-filter='today'",
                        "連線階段紀錄", "Wi-Fi 訊號紀錄", "level=advanced"):
             self.assertIn(needle, html, needle)
 
@@ -78,7 +78,8 @@ class GlassPagesTest(PwaDashboardTest):
         h = WEB.session_cards_html([_sess(i) for i in range(7)])
         self.assertEqual(h.count("data-detail='session'"), 7)
         self.assertEqual(h.count("<template class='dtpl'>"), 7)
-        self.assertEqual(h.count("class='pipe4'"), 7)
+        self.assertEqual(h.count("class='pipe4'"), 0)
+        self.assertEqual(h.count("class='tlbar'"), 7)
         self.assertIn("data-dv-title='連線詳情'", h)
         self.assertIn("class='stat-grid'", h)
         self.assertIn("顯示更早的紀錄（共 2 筆）", h)

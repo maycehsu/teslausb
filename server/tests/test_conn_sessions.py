@@ -130,10 +130,10 @@ class DiagnosticsCardRenderTest(unittest.TestCase):
         h = WEB.session_cards_html(ss)
         self.assertIn("class='scard", h)
         self.assertIn("連線中", h)
-        self.assertIn("Wi-Fi 斷線（車子移動）", h)
-        self.assertIn("<div class='sg ok'><i></i><span>Wi-Fi -78</span>", h)
-        self.assertIn("<div class='sg ok'><i></i><span>Tailscale</span>", h)
-        self.assertIn("<div class='sg ok'><i></i><span>NAS</span>", h)
+        self.assertNotIn("pipe4", h)
+        self.assertIn("class='tlbar'", h)
+        self.assertIn("傳輸完成", h)  # transfer of 5 files finished before the Wi-Fi drop
+        self.assertIn("已傳 5 檔 · 100.0 MB", h)
         self.assertIn("已傳 5 檔 · 100.0 MB", h)
         self.assertIn("<details", h)
         self.assertLess(h.index("連線中"), h.index("Wi-Fi 斷線（車子移動）"))
@@ -141,8 +141,9 @@ class DiagnosticsCardRenderTest(unittest.TestCase):
     def test_failed_stage_cross(self):
         evs = [ev(0, "ssid_connected", ssid="Home", rssi_dbm=-60), ev(20, "tailscale_disconnected", error="x")]
         h = WEB.session_cards_html(CS.build_sessions(evs, [], {}, False, now=T0 + 9000))
-        self.assertIn("<div class='sg fail'><i></i><span>Tailscale</span>", h)
-        self.assertIn("Tailscale 問題", h)
+        self.assertNotIn("pipe4", h)
+        self.assertIn("Tailscale 連線失敗", h)
+        self.assertIn("失敗原因", h)
 
 
 class LiveSessionDaemonStatusTest(unittest.TestCase):
@@ -172,8 +173,9 @@ class LiveSessionDaemonStatusTest(unittest.TestCase):
         self.assertEqual(s["tailscale"]["status"], "ok")
         self.assertEqual(s["nas"]["status"], "ok")
         h = WEB.session_cards_html(ss)
-        self.assertIn("<div class='sg ok'><i></i><span>Wi-Fi -75</span>", h)
-        self.assertIn("<div class='sg ok'><i></i><span>Tailscale</span>", h)
+        self.assertNotIn("pipe4", h)
+        self.assertIn("Green_B2 · -75 dBm", h)
+        self.assertEqual(s["status_title"], "連線中")
         # earlier sessions are not rewritten by the live status
         for old in ss[1:]:
             self.assertFalse(old["ongoing"])
@@ -185,30 +187,119 @@ class LiveSessionDaemonStatusTest(unittest.TestCase):
         self.assertTrue(s["ongoing"])
         self.assertEqual((s["wifi"]["status"], s["wifi"]["ssid"], s["wifi"]["rssi_dbm"]), ("ok", "Green_B2", -76))
         self.assertEqual(s["tailscale"]["status"], "ok")
-        self.assertIn("<div class='sg ok'><i></i><span>Wi-Fi -76</span>", WEB.session_cards_html(ss))
+        self.assertIn("Green_B2 · -76 dBm", WEB.session_cards_html(ss))
 
-    def test_tailscale_offline_is_not_marked_ok(self):
-        ds = {"connected": True, "current_ssid": "Green_B2", "signal_dbm": -76, "tailscale_online": False}
-        s = self.build(ds)[0]
+
+    def no_transfer_live(self, ds, dc=True):
+        evs = [ev(3000, "wifi_rssi_update", tier="advanced", ssid="Green_B2", rssi_dbm=-75)]
+        return CS.build_sessions(evs, [], {}, daemon_connected=dc, now=T0 + 3060, daemon_status=ds)[0]
+
+    def test_live_no_transfer_tailscale_unknown_is_not_marked_ok(self):
+        ds = {"connected": True, "current_ssid": "Green_B2", "signal_dbm": -76, "tailscale_online": None}
+        s = self.no_transfer_live(ds)
         self.assertTrue(s["ongoing"])
         self.assertEqual(s["wifi"]["status"], "ok")
         self.assertNotEqual(s["tailscale"]["status"], "ok")
-        self.assertEqual(s["nas"]["status"], "ok")  # NAS reachable alone never implies Tailscale
 
-    def test_tailscale_unknown_is_not_marked_ok(self):
-        ds = {"connected": True, "current_ssid": "Green_B2", "signal_dbm": -76, "tailscale_online": None}
-        s = self.build(ds)[0]
+    def test_live_no_transfer_tailscale_offline_is_not_marked_ok(self):
+        ds = {"connected": True, "current_ssid": "Green_B2", "signal_dbm": -76, "tailscale_online": False}
+        s = self.no_transfer_live(ds)
+        self.assertTrue(s["ongoing"])
         self.assertNotEqual(s["tailscale"]["status"], "ok")
 
-    def test_no_daemon_status_keeps_unknown(self):
-        s = self.build(None)[0]
-        self.assertNotEqual(s["wifi"]["status"], "ok")
+    def test_live_no_transfer_no_daemon_status(self):
+        s = self.no_transfer_live(None)
         self.assertNotEqual(s["tailscale"]["status"], "ok")
 
     def test_daemon_offline_does_not_fill(self):
         ds = {"connected": False, "current_ssid": "Green_B2", "signal_dbm": -76, "tailscale_online": True}
-        ss = self.build(ds, dc=False)
-        self.assertNotEqual(ss[0]["tailscale"]["status"], "ok")
+        s = self.no_transfer_live(ds, dc=False)
+        self.assertFalse(s["ongoing"])
+        self.assertNotEqual(s["tailscale"]["status"], "ok")
+
+
+class OverallOutcomeTest(unittest.TestCase):
+    def test_wifi_fail_blocks_transfer(self):
+        evs = [ev(0, "ssid_scan", ssid="B2-8", rssi_dbm=-80),
+               ev(10, "error", failed_step="ssid_connected", error="Wi-Fi association failed", detail="Wi-Fi not connected")]
+        s = CS.build_sessions(evs, [], {}, daemon_connected=False, now=T0 + 9000)[0]
+        self.assertEqual(s["outcome"], "failed")
+        self.assertEqual(s["failed_stage"], "wifi")
+        self.assertEqual(s["status_title"], "Wi-Fi 連線失敗")
+        self.assertIn("Wi-Fi association failed", s["failure_reason"])
+        h = WEB.session_cards_html([s])
+        self.assertIn("失敗階段", h)
+        self.assertIn("Wi-Fi association failed", h)
+        self.assertIn("background:#FF3B30", h)
+
+    def test_tailscale_fail_blocks_transfer(self):
+        evs = [ev(0, "ssid_connected", ssid="Home", rssi_dbm=-60),
+               ev(20, "error", failed_step="tailscale_connected", error="Tailscale Stopped"),
+               ev(20, "tailscale_disconnected", error="Tailscale Stopped")]
+        s = CS.build_sessions(evs, [], {}, daemon_connected=False, now=T0 + 9000)[0]
+        self.assertEqual((s["outcome"], s["failed_stage"], s["status_title"]), ("failed", "tailscale", "Tailscale 連線失敗"))
+        self.assertIn("Tailscale Stopped", s["failure_reason"])
+
+    def test_nas_fail_blocks_transfer(self):
+        evs = cycle(0)[:3] + [ev(30, "error", failed_step="nas_connected", error="timed out"),
+                              ev(30, "nas_disconnected", error="timed out")]
+        s = CS.build_sessions(evs, [], {}, daemon_connected=False, now=T0 + 9000)[0]
+        self.assertEqual((s["outcome"], s["failed_stage"], s["status_title"]), ("failed", "nas", "NAS 連線失敗"))
+        self.assertIn("timed out", s["failure_reason"])
+
+    def test_transfer_interrupted(self):
+        s = CS.build_sessions(cycle(0), [nas(12, 100, 2, 20.0, status="interrupted")], {}, daemon_connected=False, now=T0 + 9000)[0]
+        self.assertEqual((s["outcome"], s["status_title"]), ("failed", "傳輸中斷"))
+
+    def test_transient_tailscale_errors_then_clean_transfer_is_success(self):
+        evs = cycle(0) + [ev(60, "error", failed_step="tailscale_connected", error="tailscale ping failed: direct connection not established"),
+                          ev(60, "tailscale_disconnected", error="x"), ev(80, "tailscale_connected", ssid="Green_B2"),
+                          ev(81, "nas_connected", ssid="Green_B2")]
+        s = CS.build_sessions(evs, [nas(12, 300, 0, 0)], {"disconnect": T0 + 310}, daemon_connected=False, now=T0 + 9000)[0]
+        self.assertEqual(s["outcome"], "success")
+        self.assertEqual(s["status_title"], "無檔案待傳")
+        self.assertEqual([s[k]["status"] for k in ("wifi", "tailscale", "nas")], ["ok", "ok", "ok"])
+        h = WEB.session_cards_html([s])
+        self.assertNotIn("Tailscale 問題", h.split("<template")[0])
+        self.assertIn("連線結果", h)
+
+    def test_historical_transfer_without_wifi_tailscale_events_all_ok(self):
+        s = CS.build_sessions([], [nas(0, 540, 15, 404.6)], {}, daemon_connected=False, now=T0 + 9000)[0]
+        self.assertEqual((s["outcome"], s["status_title"]), ("success", "傳輸完成"))
+        self.assertEqual([s[k]["status"] for k in ("wifi", "tailscale", "nas")], ["ok", "ok", "ok"])
+        self.assertIsNotNone(s["transfer"]["avg_bps"])
+
+    def test_speed_bar_colors(self):
+        def color(mb, secs=100):
+            n = nas(0, secs, 3, mb)
+            ss = CS.build_sessions([], [n], {}, daemon_connected=False, now=T0 + 9000)
+            h = WEB.session_cards_html(ss)
+            import re
+            return re.search(r"tl-track'><i style='width:\d+%;background:(#[0-9A-F]+)", h).group(1)
+        self.assertEqual(color(300), "#34C759")   # 3 MB/s
+        self.assertEqual(color(100), "#007AFF")   # 1 MB/s
+        self.assertEqual(color(20), "#FF9500")    # 0.2 MB/s
+        h = WEB.session_cards_html(CS.build_sessions([], [nas(0, 100, 0, 0)], {}, daemon_connected=False, now=T0 + 9000))
+        self.assertIn("background:#B8C7D9", h)
+        self.assertIn("平均傳輸速度", WEB.session_cards_html(CS.build_sessions([], [nas(0, 100, 3, 300)], {}, daemon_connected=False, now=T0 + 9000)))
+
+
+class WifiBarTest(unittest.TestCase):
+    def test_wifi_bar_colors_and_length(self):
+        base = 1798000000
+        def e(kind, rssi, dur, i=0):
+            return dict(kind=kind, ssid="Green_B2", start_ts=base - i * 3600, end_ts=base - i * 3600 + dur,
+                        last_ts=base - i * 3600 + dur, duration_sec=dur, ongoing=False, rssi_min=rssi, rssi_max=rssi,
+                        rssi_avg=rssi, samples=3)
+        h = WEB.wifi_entries_html([e("connected", -60, 3600), e("connected", -70, 1800, 1), e("connected", -80, 600, 2),
+                                   e("connected", -88, 60, 3), e("scanned", -70, 0, 4), e("scan_fail", -80, 0, 5),
+                                   e("scanned", None, 0, 6)])
+        for c in ("#34C759", "#007AFF", "#FF9500", "#FF3B30", "#B8C7D9"):
+            self.assertIn("background:%s" % c, h)
+        self.assertIn("width:100%", h)
+        self.assertIn("width:50%", h)
+        self.assertIn("單次掃描", h)
+        self.assertIn("連不上", h)
 
 
 if __name__ == "__main__":
