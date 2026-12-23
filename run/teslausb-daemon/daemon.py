@@ -83,6 +83,8 @@ def load_config():
         "poll_timeout": float(os.environ.get("POLL_TIMEOUT", "25")),
         "heartbeat_interval": float(os.environ.get("HEARTBEAT_INTERVAL", "15")),
         "wifi_beat_interval": float(os.environ.get("WIFI_BEAT_INTERVAL", "300")),
+        "session_file": os.environ.get("SESSION_FILE", ""),
+        "boot_id_file": os.environ.get("BOOT_ID_FILE", "/proc/sys/kernel/random/boot_id"),
     }
 
 
@@ -201,6 +203,10 @@ class DaemonController:
         self._last_heartbeat_error = None
         self._last_heartbeat_latency_ms = None
         self._ts_ping_timeout_flag = None
+        self.session_file = cfg.get("session_file") or os.path.join(
+            os.path.dirname(os.path.abspath(self.state_dir)), "teslausb-daemon-session.json")
+        self._session_last_write = 0.0
+        self._session_last_key = None
         self._conn_tracker = {
             "initialized": False,
             "wifi_ssid": None,
@@ -1109,6 +1115,74 @@ class DaemonController:
                 break
         return pushed
 
+    # ---- Session boundary tracking (disconnect events + sleep/reboot detection) ----
+    def _boot_id(self):
+        try:
+            with open(self.cfg.get("boot_id_file") or "/proc/sys/kernel/random/boot_id", "r", encoding="utf-8") as f:
+                return f.read().strip() or None
+        except OSError:
+            return None
+
+    def check_previous_session(self, now=None):
+        """On startup: if the Pi rebooted while the previous session was still connected (no recorded
+        disconnect), emit a basic 'pi_sleep' event stamped at the last persisted time."""
+        t = float(now) if now is not None else time.time()
+        prev = read_json(self.session_file, None)
+        if not isinstance(prev, dict):
+            return None
+        cur_boot = self._boot_id()
+        prev_boot = prev.get("boot_id")
+        if not cur_boot or not prev_boot or cur_boot == prev_boot:
+            return None                      # daemon restart within the same boot: not a sleep boundary
+        st = prev.get("last_state") or {}
+        if prev.get("ended"):
+            return None                      # previous session already ended with a recorded disconnect
+        if not (st.get("wifi_up") or st.get("nas_up")):
+            return None
+        last_ts = prev.get("last_ts") or t
+        try:
+            last_ts = float(last_ts)
+        except (TypeError, ValueError):
+            last_ts = t
+        ssid = st.get("ssid")
+        rssi = st.get("rssi_dbm")
+        ev = self.emit_connectivity_event(
+            "basic",
+            "pi_sleep",
+            ssid=ssid,
+            rssi_dbm=rssi,
+            detail="Pi powered off / slept while connected%s; detected after reboot" % ((" to %s" % ssid) if ssid else ""),
+            meta={"reason": "pi_sleep", "last_ssid": ssid, "last_rssi_dbm": rssi,
+                  "prev_wifi_up": bool(st.get("wifi_up")), "prev_ts_up": bool(st.get("ts_up")),
+                  "prev_nas_up": bool(st.get("nas_up")), "detected_at": round(t, 3)},
+            ts_epoch=last_ts,
+        )
+        try:
+            prev["ended"] = True
+            prev["boot_id"] = cur_boot
+            atomic_write_json(self.session_file, prev)
+        except OSError:
+            pass
+        return ev
+
+    def persist_session_state(self, wifi_up, ts_up, nas_up, ssid, rssi, ended, now=None):
+        """Write the tiny session file on state change, and at most once per 60 s otherwise."""
+        t = float(now) if now is not None else time.time()
+        state = {"wifi_up": bool(wifi_up), "ts_up": bool(ts_up), "nas_up": bool(nas_up),
+                 "ssid": ssid, "rssi_dbm": rssi}
+        key = (state["wifi_up"], state["ts_up"], state["nas_up"], ssid, bool(ended))
+        if key == self._session_last_key and (t - self._session_last_write) < 60.0:
+            return False
+        try:
+            atomic_write_json(self.session_file, {"boot_id": self._boot_id(), "last_ts": round(t, 3),
+                                                  "last_state": state, "ended": bool(ended)})
+        except OSError as e:
+            LOG.debug("Could not persist session state: %s", e)
+            return False
+        self._session_last_key = key
+        self._session_last_write = t
+        return True
+
     def evaluate_connectivity(self, wifi_sample, ts_sample, nas_up, nas_error=None, scan_result=None, now=None):
         """Evaluate the 4 connectivity milestones + errors and emit Basic/Advanced events without steady-state spam."""
         t = float(now) if now is not None else time.time()
@@ -1120,6 +1194,10 @@ class DaemonController:
         freq = wifi_sample.get("freq") if wifi_sample else None
         rate = wifi_sample.get("rate") if wifi_sample else None
         wifi_connected = ssid is not None
+        prev_wifi_ssid = tr["wifi_ssid"]
+        prev_wifi_rssi = tr["wifi_rssi"]
+        prev_ts_online = tr["ts_online"]
+        prev_nas_up = tr["nas_up"]
 
         # Step 1: SSID scan
         if scan_result is not None:
@@ -1336,6 +1414,44 @@ class DaemonController:
         if ts_ready_for_nas or not nas_up:
             tr["nas_up"] = bool(nas_up)
         tr["initialized"] = True
+        # Explicit disconnect events (in addition to the legacy basic 'error' events above)
+        prev_connected = bool(prev_wifi_ssid is not None)
+        if (not wifi_connected) and prev_connected:
+            emitted.append(self.emit_connectivity_event(
+                "basic", "wifi_disconnected", ssid=prev_wifi_ssid, rssi_dbm=prev_wifi_rssi,
+                detail="Wi-Fi disconnected (was %s, last %s dBm)" % (prev_wifi_ssid, prev_wifi_rssi if prev_wifi_rssi is not None else "?"),
+                meta={"reason": "wifi_disconnected", "last_ssid": prev_wifi_ssid, "last_rssi_dbm": prev_wifi_rssi},
+                ts_epoch=t))
+            tr["disc_wifi"] = True
+        elif wifi_connected and prev_ts_online is True and ts_avail and not ts_online:
+            reason = (ts_sample.get("error") if ts_sample else None) or ("Tailscale offline (state=%s)" % (ts_state or "Unknown"))
+            emitted.append(self.emit_connectivity_event(
+                "basic", "tailscale_disconnected", ssid=ssid, rssi_dbm=rssi,
+                detail="Tailscale disconnected while Wi-Fi still connected: %s" % reason,
+                error=reason,
+                meta={"reason": "tailscale_disconnected", "backend_state": ts_state,
+                      "peer_ping": (ts_sample or {}).get("peer_ping")},
+                ts_epoch=t))
+            tr["disc_ts"] = True
+        elif wifi_connected and ts_ready_for_nas and prev_nas_up is True and not nas_up and self.cfg["server_url"]:
+            reason = nas_error or self._last_heartbeat_error or "NAS server unreachable"
+            emitted.append(self.emit_connectivity_event(
+                "basic", "nas_disconnected", ssid=ssid, rssi_dbm=rssi,
+                detail="NAS disconnected while Wi-Fi and Tailscale still connected: %s" % reason,
+                error=reason, meta={"reason": "nas_disconnected"}, ts_epoch=t))
+            tr["disc_nas"] = True
+        if wifi_connected and (prev_wifi_ssid != ssid or prev_wifi_ssid is None):
+            tr["disc_wifi"] = False
+        if ts_online:
+            tr["disc_ts"] = False
+        if nas_up:
+            tr["disc_nas"] = False
+        ended = bool(tr.get("disc_wifi") or not wifi_connected)
+        self.persist_session_state(wifi_connected, bool(ts_online) if ts_avail else False, bool(nas_up),
+                                   ssid if wifi_connected else (prev_wifi_ssid or tr.get("last_ssid")),
+                                   rssi if wifi_connected else prev_wifi_rssi, ended, now=t)
+        if wifi_connected:
+            tr["last_ssid"] = ssid
         return emitted
 
     def send_heartbeat(self, sample, ts_sample=None):
@@ -1432,6 +1548,11 @@ class DaemonController:
 
         signal.signal(signal.SIGTERM, _handle_sig)
         signal.signal(signal.SIGINT, _handle_sig)
+
+        try:
+            self.check_previous_session()
+        except Exception as e:
+            LOG.warning("check_previous_session failed: %s", e)
 
         t_poll = threading.Thread(target=self.poll_loop, name="poll-loop", daemon=True)
         t_tel = threading.Thread(target=self.telemetry_loop, name="telemetry-loop", daemon=True)

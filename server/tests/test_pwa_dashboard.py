@@ -124,7 +124,8 @@ class PwaDashboardTest(unittest.TestCase):
         ])
         basic = self.req("GET", "/diagnostics")[2].decode()
         self.assertIn("上次斷線步驟：連上 NAS", basic)
-        self.assertIn("② 連上 SSID", basic)
+        self.assertIn("class='scard", basic)
+        self.assertIn("Home", basic)
         self.assertNotIn("ADV_MARK_PWA", basic)
         adv = self.req("GET", "/diagnostics?level=advanced")[2].decode()
         self.assertIn("ADV_MARK_PWA", adv)
@@ -258,7 +259,9 @@ class PwaDashboardTest(unittest.TestCase):
             {"id": "c-5", "seq": 5, "ts_epoch": now - 10, "tier": "basic", "step": "error", "failed_step": "nas_connected",
              "error": "Permission denied (publickey) RAW_AUTH"},
         ])
-        html = self.req("GET", "/diagnostics")[2].decode()
+        bhtml = self.req("GET", "/diagnostics")[2].decode()
+        self.assertIn("class='scard", bhtml)
+        html = self.req("GET", "/diagnostics?level=advanced")[2].decode()   # raw per-event categories live in Advanced
         log = html.split("id='connlog-panel'", 1)[1].split("<div class='sect'><h2>Wi-Fi", 1)[0]
         summaries = re.findall(r"<summary>(.*?)</summary>", log, re.S)
         labels = [re.sub(r"<[^>]+>", "|", x) for x in summaries]

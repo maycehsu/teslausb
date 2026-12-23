@@ -95,7 +95,7 @@ class TailscaleRealConnectivityTest(unittest.TestCase):
         self.assertEqual(basic, [], "control-plane blip with working peer ping must not create a Basic Tailscale error")
         # NAS step stays allowed: a NAS failure is still attributed to NAS, not Tailscale
         ev2 = self.dm.evaluate_connectivity(self.wifi, ts, nas_up=False, nas_error="timed out", now=t0 + 30)
-        self.assertEqual([(e["step"], e["failed_step"]) for e in ev2 if e["tier"] == "basic"], [("error", "nas_connected")])
+        self.assertEqual([(e["step"], e["failed_step"]) for e in ev2 if e["tier"] == "basic"], [("error", "nas_connected"), ("nas_disconnected", None)])
 
     def test_running_control_offline_peer_ping_fail_is_offline_and_blocks_nas_step(self):
         fake = FakeTailscale(status_json(online=False), ping=(1, "", "no reply"))
@@ -109,7 +109,7 @@ class TailscaleRealConnectivityTest(unittest.TestCase):
         self.connect_all(t0)
         # NAS heartbeat happens to succeed in the same tick: Step 4 must NOT be emitted while Tailscale is down
         ev = self.dm.evaluate_connectivity(self.wifi, ts, nas_up=True, now=t0 + 15)
-        self.assertEqual(len(ev), 1)
+        self.assertEqual([e["step"] for e in ev], ["error", "tailscale_disconnected"])
         self.assertEqual(ev[0]["tier"], "basic")
         self.assertEqual(ev[0]["step"], "error")
         self.assertEqual(ev[0]["failed_step"], "tailscale_connected")
@@ -144,7 +144,9 @@ class TailscaleRealConnectivityTest(unittest.TestCase):
         labels = [e["step"] if e["step"] != "error" else "error:" + e["failed_step"] for e in seq if e["tier"] == "basic"]
         self.assertEqual(labels, [
             "error:nas_connected",
+            "nas_disconnected",
             "error:tailscale_connected",
+            "tailscale_disconnected",
             "tailscale_connected",
             "nas_connected",
         ])

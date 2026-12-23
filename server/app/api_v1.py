@@ -10,6 +10,7 @@ import urllib.parse
 import cam as CAM
 import config as CFG
 import control as CTRL
+import conn_sessions as CS
 import manage as MG
 
 PLAN_SEG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9 _.+()@,=-]{0,200}$")
@@ -463,6 +464,20 @@ def handle_api_v1(handler, method, raw_path, qs):
                 events=events,
             ),
         )
+        return True
+
+    if method == "GET" and sub == "connectivity-sessions":
+        try:
+            limit = max(1, min(200, int(qs.get("limit", "50"))))
+        except ValueError:
+            limit = 50
+        try:
+            import teslausb_web as WEB
+            data = WEB.build(handler.server.src, 14, ctrl)
+        except Exception:
+            data = {}
+        sessions = CS.collect(ctrl, data, limit=limit)
+        handler._json(200, dict(count=len(sessions), sessions=sessions))
         return True
 
     if method == "GET" and sub == "stream":

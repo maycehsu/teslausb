@@ -47,6 +47,7 @@ import live as LV
 import control as CTRL
 import api_v1 as API1
 import ui_shell as UI
+import conn_sessions as CS
 
 NAS_BASE = CFG.state_dir()
 PI = CFG.pi_ip()
@@ -1096,6 +1097,11 @@ CONN_STEP_LABELS = {
     "tailscale_detail": ("Tailscale 明細", ""),
     "nas_retry": ("NAS 重試", "warn"),
     "daemon_start": ("Daemon 啟動", ""),
+    "wifi_disconnected": ("Wi-Fi 斷線", "bad"),
+    "tailscale_disconnected": ("Tailscale 斷線", "bad"),
+    "nas_disconnected": ("NAS 斷線", "bad"),
+    "pi_sleep": ("Pi 休眠／斷電", "warn"),
+    "power_off": ("Pi 休眠／斷電", "warn"),
 }
 
 FAILED_STEP_ZH = {
@@ -2486,10 +2492,16 @@ def diagnostics_html(data, ctrl, level="basic"):
 
     counts = summ.get("counts") or {}
     h.append("<div class='sect'><h2>連線紀錄</h2><div class='seg'>"
-             "<a href='/diagnostics?level=basic'%s>基本（%d）</a><a href='/diagnostics?level=advanced'%s>進階（%d）</a></div></div>" % (
-                 " class='on'" if lvl == "basic" else "", counts.get("basic", 0),
-                 " class='on'" if lvl == "advanced" else "", counts.get("total", 0)))
-    log = diag_log_html(data, ctrl, lvl)
+             "<a href='/diagnostics?level=basic'%s>基本</a><a href='/diagnostics?level=advanced'%s>進階</a></div></div>" % (
+                 " class='on'" if lvl == "basic" else "",
+                 " class='on'" if lvl == "advanced" else ""))
+    if lvl == "basic":
+        try:
+            log = session_cards_html(CS.collect(ctrl, data))
+        except Exception as e:
+            log = "<div class='panel muted'>連線階段讀取失敗：%s</div>" % esc(e)
+    else:
+        log = diag_log_html(data, ctrl, lvl)
     log = re.sub(r"<div class='ctrl-head'.*?</div></div>", "", log, count=1, flags=re.S)
     h.append(log or "<div class='panel muted'>尚無紀錄</div>")
 
@@ -2504,6 +2516,8 @@ def diagnostics_html(data, ctrl, level="basic"):
 
 HELP_DIAG = ("<h3>5 步驟</h3><ol><li>掃描 SSID（含訊號強度）</li><li>連上 Wi-Fi</li><li>連上 Tailscale</li><li>連上 NAS</li><li>錯誤：標示失敗的步驟</li></ol>"
              "<p><b>基本</b>只列出主要步驟；<b>進階</b>另外包含訊號更新、掃描明細、重試等完整明細。</p>"
+             "<h3>連線階段（基本）</h3><p>每次 Pi 連線算一個階段。新階段從斷線、休眠或超過 5 分鐘沒有活動後的下一次連線開始。卡片顯示時間、結束原因、Wi-Fi → Tailscale → NAS 三階段結果與傳輸摘要；點卡片展開事件時間軸。</p>"
+             "<p>結束原因：<b>連線中</b>目前仍連線；<b>同步完成</b>正常結束且有傳檔；<b>無檔案待傳</b>正常結束且沒有檔案；<b>Wi-Fi 斷線（車子移動）</b>Pi 仍開著但 Wi-Fi 斷了；<b>Tailscale 問題</b>／<b>NAS 問題</b>該階段失敗或中途斷線；<b>Pi 休眠／斷電</b>車子休眠或斷電；<b>傳輸中斷</b>上傳途中中斷且沒有更明確的原因。</p>"
              "<h3>Wi-Fi 訊號紀錄</h3><p>Pi 每 15 秒檢查一次 Wi-Fi，SSID 或 NAS 連線狀態改變時記一筆，平常每 5 分鐘記一次；紀錄在 Pi 下次連上 NAS 時帶回。時間是 Pi 的時鐘。</p>")
 
 
@@ -2512,7 +2526,7 @@ def diagnostics_page(data, ctrl, level="basic"):
            "<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'><meta name='color-scheme' content='dark'>"
            "<title>診斷 · TeslaUSB</title><style>%s</style></head><body><main><header class='top'></header>%s"
            "</main><script>%s</script></body></html>") % (
-        CSS + MG.STORAGE_CSS + CONTROL_CSS + PAGE_CSS + LOG_CSS, diagnostics_html(data, ctrl, level), CONTROL_JS)
+        CSS + MG.STORAGE_CSS + CONTROL_CSS + PAGE_CSS + LOG_CSS + SESSION_CSS, diagnostics_html(data, ctrl, level), CONTROL_JS)
     return UI.decorate(doc, "diag", "診斷", HELP_DIAG)
 
 
@@ -2713,6 +2727,101 @@ def diag_log_html(data, ctrl, level="basic"):
     h.append("</div>")
     return "".join(h)
 
+
+
+# ---------------------------------------------------------------- connection sessions (連線階段) cards
+SESSION_CSS = """
+.scards{display:flex;flex-direction:column;gap:10px}
+.scard{background:var(--panel);border:1px solid var(--line);border-radius:18px;overflow:hidden}
+.scard>summary{list-style:none;cursor:pointer;padding:13px 15px 12px;touch-action:manipulation;display:block}
+.scard>summary::-webkit-details-marker{display:none}
+.sc-top{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.sc-time{font-size:14.5px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sc-pill{font-size:12px;font-weight:600;padding:3px 9px;border-radius:999px;white-space:nowrap;border:1px solid transparent}
+.sc-pill.ok{color:var(--ok);background:rgba(52,199,89,.12)}
+.sc-pill.warn{color:var(--warn);background:rgba(255,159,10,.14)}
+.sc-pill.bad{color:var(--bad);background:rgba(255,69,58,.14)}
+.sc-pill.off{color:var(--mut);background:rgba(255,255,255,.06)}
+.sc-pipe{display:flex;flex-wrap:wrap;gap:4px 6px;margin-top:9px;font-size:13px;color:var(--tx)}
+.sc-pipe .st{white-space:nowrap}
+.sc-pipe .st.ok b{color:var(--ok);font-weight:600}
+.sc-pipe .st.fail b{color:var(--bad);font-weight:600}
+.sc-pipe .st.none{color:var(--mut)}
+.sc-pipe .ar{color:var(--mut)}
+.sc-bot{margin-top:7px;font-size:12.5px;color:var(--mut);display:flex;justify-content:space-between}
+.sc-bot:after{content:'\2304';transition:transform .15s}
+.scard[open] .sc-bot:after{transform:rotate(180deg)}
+.sc-tl{border-top:1px solid var(--line);padding:8px 15px 12px}
+.sc-ev{display:grid;grid-template-columns:62px minmax(0,1fr);gap:8px;font-size:12.5px;padding:4px 0;color:var(--tx)}
+.sc-ev .t{color:var(--mut);font-variant-numeric:tabular-nums}
+.sc-ev.bad .l{color:var(--bad)}
+.sc-ev.warn .l{color:var(--warn)}
+.sc-ev .d{color:var(--mut);font-size:12px;word-break:break-word;margin-top:1px}
+"""
+
+
+def _dur_zh(sec):
+    sec = int(sec or 0)
+    if sec < 60:
+        return "%d 秒" % sec
+    m = sec // 60
+    if m < 60:
+        return "%d 分鐘" % m
+    return "%d 小時 %d 分" % (m // 60, m % 60)
+
+
+def _sess_range(s):
+    a = time.localtime(s["start_ts"])
+    txt = time.strftime("%m/%d %H:%M", a)
+    if s.get("ongoing"):
+        txt += " – 現在"
+    else:
+        b = time.localtime(s.get("end_ts") or s["last_ts"])
+        txt += " – " + (time.strftime("%H:%M", b) if (a.tm_year, a.tm_yday) == (b.tm_year, b.tm_yday) else time.strftime("%m/%d %H:%M", b))
+    return txt + " · " + _dur_zh(s.get("duration_sec"))
+
+
+def _stage(status, name):
+    mark = {"ok": "✓", "fail": "✕"}.get(status, "·")
+    return "<span class='st %s'><b>%s</b> %s</span>" % (status, mark, esc(name))
+
+
+def session_cards_html(sessions):
+    if not sessions:
+        return "<div class='panel muted' style='padding:14px 16px'>尚無連線階段</div>"
+    h = ["<div class='scards' id='connlog-panel'>"]
+    for s in sessions:
+        w = s["wifi"]
+        wname = w.get("ssid") or "Wi-Fi"
+        if w.get("rssi_dbm") is not None and w["status"] == "ok":
+            wname += " (%d dBm)" % int(w["rssi_dbm"])
+        pipe = "<span class='ar'>→</span>".join([_stage(w["status"], wname), _stage(s["tailscale"]["status"], "Tailscale"),
+                                                 _stage(s["nas"]["status"], "NAS")])
+        tl = []
+        for e in s.get("events") or []:
+            step = e.get("step") or ""
+            cls = "bad" if step == "error" or step.endswith("_disconnected") else ("warn" if step in ("pi_sleep", "power_off") else "")
+            det = []
+            if e.get("error"):
+                det.append(str(e["error"]))
+            if e.get("detail") and e.get("detail") != e.get("error"):
+                det.append(str(e["detail"]))
+            if e.get("rssi_dbm") is not None:
+                det.append("%d dBm" % int(e["rssi_dbm"]))
+            lab = e.get("label") or step
+            if e.get("tier") == "advanced":
+                lab += "（進階）"
+            tl.append("<div class='sc-ev %s'><span class='t'>%s</span><div><div class='l'>%s</div>%s</div></div>" % (
+                cls, esc(time.strftime("%H:%M:%S", time.localtime(e["ts"] or 0))), esc(lab),
+                ("<div class='d'>%s</div>" % esc(" · ".join(det))) if det else ""))
+        h.append("<details class='scard%s'><summary><div class='sc-top'><span class='sc-time'>%s</span>"
+                 "<span class='sc-pill %s'>%s</span></div><div class='sc-pipe'>%s</div>"
+                 "<div class='sc-bot'><span>%s</span></div></summary><div class='sc-tl'>%s</div></details>" % (
+                     " live" if s.get("ongoing") else "", esc(_sess_range(s)), esc(s.get("end_reason_kind") or "off"),
+                     esc(s.get("end_reason") or ""), pipe, esc(s["transfer"]["summary"]),
+                     "".join(tl) or "<div class='muted'>無事件</div>"))
+    h.append("</div>")
+    return "".join(h)
 
 if __name__ == "__main__":
     main()

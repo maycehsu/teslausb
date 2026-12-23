@@ -228,9 +228,12 @@ class ConnectivityLogsServerTest(unittest.TestCase):
             st, dhtml = self._req("GET", "/diagnostics")
             self.assertEqual(st, 200)
             self.assertIn("上次斷線步驟：連上 NAS", dhtml)
+            self.assertIn("class='scard", dhtml)   # Basic view now shows connection-session cards
+            self.assertNotIn("ADV_ONLY_SIGNAL_MARKER", dhtml)
+            st, dhtml = self._req("GET", "/diagnostics?level=advanced")
+            self.assertEqual(st, 200)
             self.assertIn("② 連上 SSID", dhtml)
             self.assertIn("⑤ 錯誤 · 連上 NAS", dhtml)
-            self.assertNotIn("ADV_ONLY_SIGNAL_MARKER", dhtml)
 
             # GET /fragment/live?wifi=1&conn_level=advanced shows advanced events too
             st, adv_html = self._req("GET", "/fragment/live?wifi=1&conn_level=advanced")

@@ -1,0 +1,376 @@
+"""Connection-session aggregation for the TeslaUSB diagnostics view and /api/v1/connectivity-sessions.
+
+Merges Pi connectivity events (control.db), NAS transfer sessions (teslausb_report) and the Pi
+disconnect mark into chronological "Connection Sessions" (連線階段), newest first.
+"""
+import time
+
+GAP_SEC = 300            # no activity for > 5 min starts a new session
+NAS_START_LEAD = 300     # a NAS session starting this long before the first Pi event can open a session
+NAS_MATCH_TAIL = 120     # NAS session may start up to this long after the session's last activity
+STALE_SEC = 600          # daemon offline and no activity for this long => the session is over
+
+START_STEPS = ("ssid_scan", "ssid_connected")
+END_STEPS = ("wifi_disconnected", "tailscale_disconnected", "nas_disconnected", "pi_sleep", "power_off")
+DISC_MAP = {
+    "wifi_disconnected": "wifi",
+    "tailscale_disconnected": "tailscale",
+    "nas_disconnected": "nas",
+    "pi_sleep": "sleep",
+    "power_off": "sleep",
+}
+LEGACY_ERR = {"ssid_connected": "wifi", "tailscale_connected": "tailscale", "nas_connected": "nas"}
+
+REASON = {
+    "ongoing": ("連線中", "ok", "ongoing"),
+    "sync_done": ("同步完成", "ok", "sync_done"),
+    "no_files": ("無檔案待傳", "ok", "no_files"),
+    "wifi": ("Wi-Fi 斷線（車子移動）", "warn", "wifi_disconnected"),
+    "tailscale": ("Tailscale 問題", "bad", "tailscale_problem"),
+    "nas": ("NAS 問題", "bad", "nas_problem"),
+    "sleep": ("Pi 休眠／斷電", "warn", "pi_sleep"),
+    "interrupted": ("傳輸中斷", "bad", "transfer_interrupted"),
+    "unknown": ("已結束", "off", "ended"),
+}
+
+STEP_ZH = {
+    "ssid_scan": "掃描 SSID",
+    "ssid_connected": "連上 Wi-Fi",
+    "tailscale_connected": "連上 Tailscale",
+    "nas_connected": "連上 NAS",
+    "wifi_disconnected": "Wi-Fi 斷線",
+    "tailscale_disconnected": "Tailscale 斷線",
+    "nas_disconnected": "NAS 斷線",
+    "pi_sleep": "Pi 休眠／斷電",
+    "power_off": "Pi 休眠／斷電",
+    "wifi_rssi_update": "訊號更新",
+    "ssid_scan_detail": "掃描明細",
+    "tailscale_detail": "Tailscale 明細",
+    "nas_retry": "NAS 重試",
+    "daemon_start": "Daemon 啟動",
+}
+
+
+def _f(x, d=None):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return d
+
+
+def _disc_kind(ev):
+    """Return 'wifi'/'tailscale'/'nas'/'sleep' if the event ends connectivity, else None."""
+    step = ev.get("step") or ""
+    if step in DISC_MAP:
+        return DISC_MAP[step]
+    if step == "error":
+        return LEGACY_ERR.get(ev.get("failed_step") or "")
+    return None
+
+
+def _label(ev):
+    step = ev.get("step") or ""
+    if step == "error":
+        fs = ev.get("failed_step") or ""
+        return {"ssid_scan": "找不到 Wi-Fi", "ssid_connected": "Wi-Fi 斷線",
+                "tailscale_connected": "Tailscale 錯誤", "nas_connected": "NAS 錯誤"}.get(fs, "錯誤")
+    return STEP_ZH.get(step, step)
+
+
+def _mb(b):
+    return "%.1f MB" % ((b or 0) / 1048576.0)
+
+
+def _new(start):
+    return {"start": start, "events": [], "nas": [], "marks": [], "closed": False, "last": start, "boundary": None}
+
+
+def build_sessions(events, nas_sessions=None, marks=None, daemon_connected=None, now=None,
+                   gap=GAP_SEC, limit=50):
+    """Return list of session dicts, newest first.
+
+    events: connectivity event dicts (any order) with ts_epoch, step, tier, ...
+    nas_sessions: teslausb_report sessions (start, end, files, bytes, status)
+    marks: dict with 'disconnect' epoch (Pi archive-finished mark) or None
+    daemon_connected: True/False/None -- whether the daemon link is currently up
+    """
+    now = float(now if now is not None else time.time())
+    evs = sorted([e for e in (events or []) if _f(e.get("ts_epoch")) is not None],
+                 key=lambda e: (_f(e.get("ts_epoch")), e.get("seq") or 0))
+    nss = sorted([s for s in (nas_sessions or []) if _f(s.get("start")) is not None], key=lambda s: _f(s["start"]))
+
+    # timeline: ('ev', t, obj) / ('nas', t, obj)
+    items = [("ev", _f(e["ts_epoch"]), e) for e in evs] + [("nas", _f(s["start"]), s) for s in nss]
+    items.sort(key=lambda x: (x[1], 0 if x[0] == "ev" else 1))
+
+    sessions = []
+    cur = None
+    for kind, t, obj in items:
+        if kind == "nas":
+            if cur is not None and not cur["closed"] and t <= cur["last"] + NAS_MATCH_TAIL + gap:
+                cur["nas"].append(obj)
+                cur["last"] = max(cur["last"], _f(obj.get("end"), t))
+                continue
+            if cur is not None:
+                sessions.append(cur)
+            cur = _new(t)
+            cur["nas"].append(obj)
+            cur["last"] = max(t, _f(obj.get("end"), t))
+            continue
+        step = obj.get("step") or ""
+        if cur is not None and step in ("pi_sleep", "power_off") and cur.get("boundary") != "sleep" and not cur["closed"]:                pass
+        elif cur is not None:
+            new = False
+            if cur["closed"] and not (t - cur.get("ended_at", -1e18) <= 2 and _disc_kind(obj)):
+                new = True
+            elif cur.get("boundary") == "sleep":
+                new = True
+            elif t - cur["last"] > gap:
+                new = True
+            if new:
+                sessions.append(cur)
+                cur = None
+        if cur is None:
+            cur = _new(t)
+        cur["events"].append(obj)
+        cur["last"] = max(cur["last"], t)
+        dk = _disc_kind(obj)
+        if dk:
+            cur["ended_kind"] = dk
+            cur["ended_at"] = t
+            if dk == "wifi":
+                cur["closed"] = True
+            if dk == "sleep":
+                cur["boundary"] = "sleep"
+        elif step in ("ssid_connected", "tailscale_connected", "nas_connected"):
+            # recovered / reconnected inside the same session
+            if step == "ssid_connected":
+                cur["ended_kind"] = None
+            elif cur.get("ended_kind") in ("tailscale", "nas"):
+                cur["ended_kind"] = None
+    if cur is not None:
+        sessions.append(cur)
+
+    # disconnect mark (Pi finished archiving) -> belongs to the session covering / just before it
+    mk = _f((marks or {}).get("disconnect"))
+    if mk is not None:
+        for s in sessions:
+            if s["start"] - 5 <= mk <= s["last"] + gap:
+                s["marks"].append(mk)
+                s["last"] = max(s["last"], mk)
+                break
+
+    out = []
+    n = len(sessions)
+    for i, s in enumerate(sessions):
+        out.append(_summarize(s, i, n, i + 1 < n and sessions[i + 1] or None, daemon_connected, now, gap))
+    out.reverse()
+    return out[:limit] if limit else out
+
+
+def _summarize(s, idx, n, nxt, daemon_connected, now, gap):
+    evs = s["events"]
+    start = s["start"]
+    end = s["last"]
+    for ns in s["nas"]:
+        end = max(end, _f(ns.get("end"), end))
+    is_last = nxt is None
+
+    # ---- stages
+    ssid = None
+    rssis = []
+    wifi_ok = ts_ok = nas_ok = False
+    wifi_fail = ts_fail = nas_fail = False
+    scanned = False
+    last_disc = None       # last disconnect kind seen (explicit or legacy)
+    last_disc_ev = None
+    for e in evs:
+        step = e.get("step") or ""
+        if e.get("ssid") and step in ("ssid_connected", "wifi_rssi_update"):
+            ssid = e["ssid"]
+        if e.get("rssi_dbm") is not None and step in ("ssid_connected", "wifi_rssi_update", "nas_connected", "tailscale_connected"):
+            try:
+                rssis.append(int(e["rssi_dbm"]))
+            except (TypeError, ValueError):
+                pass
+        if step == "ssid_scan":
+            scanned = True
+        if step == "ssid_connected":
+            wifi_ok = True
+        if step == "tailscale_connected":
+            ts_ok = True
+        if step == "nas_connected":
+            nas_ok = True
+        dk = _disc_kind(e)
+        if dk:
+            last_disc, last_disc_ev = dk, e
+            if dk == "wifi":
+                wifi_fail = wifi_fail or not wifi_ok
+            if step == "error" and e.get("failed_step") == "ssid_scan":
+                wifi_fail = True
+    for e in evs:
+        if e.get("step") == "error" and e.get("failed_step") == "ssid_scan" and not wifi_ok:
+            wifi_fail = True
+    if s["nas"]:
+        nas_ok = True
+    if not wifi_ok and any(e.get("step") in ("tailscale_connected", "nas_connected") for e in evs):
+        wifi_ok = True
+    if not ssid:
+        for e in evs:
+            if e.get("ssid"):
+                ssid = e["ssid"]
+                break
+
+    # explicit end events override
+    explicit = [e for e in evs if (e.get("step") or "") in END_STEPS]
+    last_explicit = explicit[-1] if explicit else None
+
+    # ---- transfer summary
+    files = sum(int(ns.get("files") or 0) for ns in s["nas"])
+    nbytes = sum(int(ns.get("bytes") or 0) for ns in s["nas"])
+    nas_statuses = [ns.get("status") or "" for ns in s["nas"]]
+    transfer_running = any(st == "running" for st in nas_statuses)
+    transfer_bad = any(st in ("interrupted", "lost-end") or st.startswith("error(") for st in nas_statuses)
+    transfer_stalled = any(st == "stalled" for st in nas_statuses)
+    reached_nas = nas_ok
+
+    # ---- ongoing?
+    ongoing = False
+    if is_last and daemon_connected and not s["closed"] and not last_explicit:
+        if now - end <= STALE_SEC or transfer_running:
+            ongoing = True
+        elif last_disc is None:
+            ongoing = True
+
+    # ---- end reason
+    if ongoing:
+        rk = "ongoing"
+    else:
+        dk = DISC_MAP.get((last_explicit or {}).get("step") or "") if last_explicit else None
+        # a disconnect followed by recovery within the session is not the end cause
+        if dk and last_disc_ev is not None and last_explicit is not last_disc_ev and _f(last_explicit.get("ts_epoch")) < _f(last_disc_ev.get("ts_epoch"), 0):
+            dk = None
+        if dk is None and last_disc and last_disc_ev is not None and _f(last_disc_ev.get("ts_epoch"), 0) >= end - 1:
+            dk = last_disc
+        if dk is None and last_disc and last_explicit is None:
+            # legacy: last event of the session is an error
+            tail = [e for e in evs if _f(e.get("ts_epoch"), 0) >= (_f(last_disc_ev.get("ts_epoch"), 0))]
+            recovered = any((e.get("step") or "") in ("ssid_connected", "tailscale_connected", "nas_connected") for e in tail[1:])
+            if not recovered:
+                dk = last_disc
+        if dk in ("wifi", "tailscale", "nas", "sleep"):
+            rk = dk
+        elif transfer_stalled:
+            rk = "sleep"
+        elif transfer_bad:
+            rk = "interrupted"
+        elif wifi_fail and not wifi_ok:
+            rk = "wifi"
+        elif files > 0:
+            rk = "sync_done"
+        elif reached_nas and s["marks"]:
+            rk = "no_files"
+        elif reached_nas and daemon_connected is None and not evs:
+            rk = "no_files"
+        elif is_last and daemon_connected is False:
+            rk = "sleep"
+        elif not is_last:
+            rk = "sleep"
+        else:
+            rk = "unknown"
+        # a transfer that was running/interrupted when the Pi vanished
+        if rk == "sleep" and transfer_running:
+            rk = "interrupted"
+
+    if files > 0:
+        tsum = "已傳 %d 檔 · %s" % (files, _mb(nbytes))
+        tstate = "files"
+    elif reached_nas and (s["nas"] or rk in ("no_files", "sync_done") or ongoing):
+        tsum = "無檔案待傳" if not transfer_running else "傳輸中"
+        tstate = "none"
+    elif reached_nas:
+        tsum = "無檔案待傳"
+        tstate = "none"
+    else:
+        tsum = "未開始"
+        tstate = "not_started"
+
+    def st(ok, fail):
+        return "ok" if ok else ("fail" if fail else "none")
+
+    ts_failed = (not ts_ok) and (last_disc == "tailscale" or any(
+        e.get("step") == "error" and e.get("failed_step") == "tailscale_connected" for e in evs)
+        or any(e.get("step") == "tailscale_disconnected" for e in evs))
+    nas_failed = (not nas_ok) and (last_disc == "nas" or any(
+        e.get("step") == "error" and e.get("failed_step") == "nas_connected" for e in evs)
+        or any(e.get("step") == "nas_disconnected" for e in evs))
+    wifi_failed = (not wifi_ok) and (wifi_fail or scanned)
+    if ts_ok and not wifi_ok:
+        wifi_ok = True
+        wifi_failed = False
+
+    label, kind, code = REASON[rk]
+    tl = []
+    for e in evs:
+        if e.get("tier") == "advanced":
+            continue
+        tl.append({
+            "ts": _f(e.get("ts_epoch")),
+            "source": "pi",
+            "step": e.get("step"),
+            "tier": e.get("tier"),
+            "label": _label(e),
+            "failed_step": e.get("failed_step"),
+            "ssid": e.get("ssid"),
+            "rssi_dbm": e.get("rssi_dbm"),
+            "detail": e.get("detail") or "",
+            "error": e.get("error"),
+            "meta": e.get("meta") or {},
+        })
+    for ns in s["nas"]:
+        tl.append({"ts": _f(ns.get("start")), "source": "nas", "step": "transfer_start", "tier": "basic",
+                   "label": "NAS 傳輸開始", "detail": "", "error": None})
+        stt = ns.get("status") or ""
+        if stt != "running":
+            tl.append({"ts": _f(ns.get("end")), "source": "nas", "step": "transfer_end", "tier": "basic",
+                       "label": {"ok": "NAS 傳輸結束", "stalled": "NAS 傳輸停滯"}.get(stt, "NAS 傳輸中斷" if (stt in ("interrupted", "lost-end") or stt.startswith("error(")) else "NAS 傳輸結束"),
+                       "detail": "%d 檔 · %s · %s" % (int(ns.get("files") or 0), _mb(ns.get("bytes")), stt), "error": None})
+    for m in s["marks"]:
+        tl.append({"ts": m, "source": "nas", "step": "pi_disconnect_mark", "tier": "basic",
+                   "label": "Pi 存檔結束", "detail": "", "error": None})
+    tl.sort(key=lambda x: x["ts"] or 0)
+
+    end_ts = None if ongoing else end
+    dur_to = now if ongoing else end
+    return {
+        "id": "s%d" % int(start),
+        "start_ts": start,
+        "end_ts": end_ts,
+        "last_ts": end,
+        "duration_sec": max(0, int(round(dur_to - start))),
+        "ongoing": ongoing,
+        "wifi": {"status": st(wifi_ok, wifi_failed), "ssid": ssid,
+                 "rssi_dbm": rssis[-1] if rssis else None,
+                 "rssi_min": min(rssis) if rssis else None},
+        "tailscale": {"status": st(ts_ok, ts_failed)},
+        "nas": {"status": st(nas_ok, nas_failed)},
+        "transfer": {"files": files, "bytes": nbytes, "summary": tsum, "state": tstate,
+                     "nas_sessions": len(s["nas"]), "statuses": nas_statuses},
+        "end_reason": label,
+        "end_reason_code": code,
+        "end_reason_kind": kind,
+        "events": tl,
+    }
+
+
+def collect(ctrl, data, level="all", limit=50, now=None):
+    """Convenience: gather inputs from the control store and report data."""
+    events = ctrl.list_connectivity_events(level="all", limit=500) if ctrl is not None else []
+    dc = None
+    if ctrl is not None:
+        try:
+            dc = bool(ctrl.get_daemon_status().get("connected"))
+        except Exception:
+            dc = None
+    data = data or {}
+    return build_sessions(events, data.get("sessions") or [], data.get("marks") or {}, dc, now=now, limit=limit)

@@ -89,7 +89,8 @@ class ConnectivityDaemonTest(unittest.TestCase):
         self.dm.cfg["server_url"] = "http://127.0.0.1:9999"
         wifi_weak = {"ssid": "Green_B2", "signal_dbm": "-87", "freq": "2412", "rate": "24"}
         ev4 = self.dm.evaluate_connectivity(wifi_weak, ts_up, nas_up=False, nas_error="timed out", now=t0 + 45)
-        self.assertEqual(len(ev4), 1)
+        # legacy error event is kept; the explicit nas_disconnected event is appended after it
+        self.assertEqual([e["step"] for e in ev4], ["error", "nas_disconnected"])
         self.assertEqual(ev4[0]["tier"], "basic")
         self.assertEqual(ev4[0]["step"], "error")
         self.assertEqual(ev4[0]["failed_step"], "nas_connected")
@@ -97,7 +98,8 @@ class ConnectivityDaemonTest(unittest.TestCase):
         # 5) Tailscale drops -> basic error with failed_step='tailscale_connected'
         ts_down = {"available": True, "online": False, "state": "Stopped", "ip": None, "hostname": "teslausb-m4-test", "derp": None, "health": [], "error": "Tailscale Stopped"}
         ev5 = self.dm.evaluate_connectivity(wifi_weak, ts_down, nas_up=False, now=t0 + 60)
-        self.assertEqual(len(ev5), 1)
+        # legacy error event is kept; the explicit tailscale_disconnected event is appended after it
+        self.assertEqual([e["step"] for e in ev5], ["error", "tailscale_disconnected"])
         self.assertEqual(ev5[0]["tier"], "basic")
         self.assertEqual(ev5[0]["step"], "error")
         self.assertEqual(ev5[0]["failed_step"], "tailscale_connected")
@@ -105,7 +107,8 @@ class ConnectivityDaemonTest(unittest.TestCase):
         # 6) Wi-Fi drops -> basic error with failed_step='ssid_connected'
         wifi_down = {"ssid": "-", "signal_dbm": "-", "freq": "-", "rate": "-"}
         ev6 = self.dm.evaluate_connectivity(wifi_down, ts_down, nas_up=False, now=t0 + 75)
-        self.assertEqual(len(ev6), 1)
+        # legacy error event is kept; the explicit wifi_disconnected event is appended after it
+        self.assertEqual([e["step"] for e in ev6], ["error", "wifi_disconnected"])
         self.assertEqual(ev6[0]["tier"], "basic")
         self.assertEqual(ev6[0]["step"], "error")
         self.assertEqual(ev6[0]["failed_step"], "ssid_connected")
