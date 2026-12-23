@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for the Phase 1 dashboard redesign: 4-tab shell, PWA assets, /diagnostics, /settings, /api/v1 aliases."""
 import json
+import re
 import os
 import sys
 import tempfile
@@ -242,6 +243,46 @@ class PwaDashboardTest(unittest.TestCase):
             else:
                 os.environ["ARCHIVE_QUOTA_GB"] = old
             MG._SIZE_CACHE.clear()
+
+    def test_diagnostics_categories_disconnects_and_expandable_details(self):
+        now = time.time()
+        self.srv.control.ingest_connectivity_events([
+            {"id": "c-1", "seq": 1, "ts_epoch": now - 50, "tier": "basic", "step": "error", "failed_step": "nas_connected",
+             "ssid": "Home", "rssi_dbm": -70, "error": "<urlopen error timed out>", "detail": "NAS server heartbeat failed"},
+            {"id": "c-2", "seq": 2, "ts_epoch": now - 40, "tier": "basic", "step": "error", "failed_step": "tailscale_connected",
+             "error": "tailscale ping RAW_TS_DETAIL failed"},
+            {"id": "c-3", "seq": 3, "ts_epoch": now - 30, "tier": "basic", "step": "error", "failed_step": "ssid_connected",
+             "ssid": "Home", "error": "Wi-Fi disconnected (was Home)"},
+            {"id": "c-4", "seq": 4, "ts_epoch": now - 20, "tier": "basic", "step": "error", "failed_step": "ssid_scan",
+             "error": "No Wi-Fi SSIDs found in scan"},
+            {"id": "c-5", "seq": 5, "ts_epoch": now - 10, "tier": "basic", "step": "error", "failed_step": "nas_connected",
+             "error": "Permission denied (publickey) RAW_AUTH"},
+        ])
+        html = self.req("GET", "/diagnostics")[2].decode()
+        log = html.split("id='connlog-panel'", 1)[1].split("<div class='sect'><h2>Wi-Fi", 1)[0]
+        summaries = re.findall(r"<summary>(.*?)</summary>", log, re.S)
+        labels = [re.sub(r"<[^>]+>", "|", x) for x in summaries]
+        joined = " ".join(labels)
+        for cat in ("連線逾時", "Tailscale 斷線", "Wi-Fi 斷線", "找不到 Wi-Fi", "驗證失敗"):
+            self.assertIn(cat, joined)
+        # raw technical strings are not in the visible summary line, only inside the expandable details
+        self.assertNotIn("RAW_TS_DETAIL", joined)
+        self.assertNotIn("RAW_AUTH", joined)
+        self.assertNotIn("urlopen", joined)
+        self.assertIn("RAW_TS_DETAIL", log)
+        self.assertIn("<details class='lrow", log)
+        self.assertIn("⑤ 錯誤 · 連上 NAS", log)   # original classification kept in details
+
+    def test_session_disconnect_categories(self):
+        data = {"sessions": [
+            {"start": 1000, "end": 1100, "dur": 100, "status": "ok", "files": 0, "bytes": 0, "speed": None},
+            {"start": 2000, "end": 2300, "dur": 300, "status": "ok", "files": 12, "bytes": 5000, "speed": 1.5},
+            {"start": 3000, "end": 3100, "dur": 100, "status": "interrupted", "files": 2, "bytes": 50, "speed": None},
+            {"start": 4000, "end": 4100, "dur": 100, "status": "stalled", "files": 1, "bytes": 5, "speed": None},
+            {"start": 5000, "end": 5100, "dur": 10, "status": "running", "files": 0, "bytes": 0, "speed": None},
+        ], "marks": {"disconnect": None}}
+        cats = {r["ts"]: r["cat"] for r in WEB._session_disconnects(data)}
+        self.assertEqual(cats, {1100: "無檔案待傳", 2300: "同步完成", 3100: "傳輸中斷", 4100: "Pi 休眠／失聯"})
 
 
 if __name__ == "__main__":

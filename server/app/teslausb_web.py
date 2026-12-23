@@ -2459,7 +2459,12 @@ def diagnostics_html(data, ctrl, level="basic"):
             parts.append("%d dBm" % int(le["rssi_dbm"]))
         if le.get("error"):
             parts.append(str(le["error"]))
-        h.append("<div class='banner-bad'><b>上次斷線步驟：%s</b><div class='muted'>%s</div></div>" % (esc(fstep), esc(" · ".join(parts))))
+        bcat = categorize_conn(le)[0]
+        bdet = "".join("<div>%s</div>" % esc(x) for x in parts[1:])
+        if le.get("detail") and le.get("detail") != le.get("error"):
+            bdet += "<div>%s</div>" % esc(le["detail"])
+        h.append("<details class='banner-bad banner-d'><summary><b>上次斷線步驟：%s</b> · %s <span class='muted'>%s</span></summary><div class='ld'>%s</div></details>"
+                 % (esc(fstep), esc(bcat), esc(parts[0]), bdet or "<div>-</div>"))
 
     meta = data.get("ts_meta") or {}
     dc, ts_live = daemon_live(ctrl)
@@ -2484,7 +2489,7 @@ def diagnostics_html(data, ctrl, level="basic"):
              "<a href='/diagnostics?level=basic'%s>基本（%d）</a><a href='/diagnostics?level=advanced'%s>進階（%d）</a></div></div>" % (
                  " class='on'" if lvl == "basic" else "", counts.get("basic", 0),
                  " class='on'" if lvl == "advanced" else "", counts.get("total", 0)))
-    log = conn_log_html(ctrl, conn_level=lvl) if ctrl is not None else ""
+    log = diag_log_html(data, ctrl, lvl)
     log = re.sub(r"<div class='ctrl-head'.*?</div></div>", "", log, count=1, flags=re.S)
     h.append(log or "<div class='panel muted'>尚無紀錄</div>")
 
@@ -2507,7 +2512,7 @@ def diagnostics_page(data, ctrl, level="basic"):
            "<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'><meta name='color-scheme' content='dark'>"
            "<title>診斷 · TeslaUSB</title><style>%s</style></head><body><main><header class='top'></header>%s"
            "</main><script>%s</script></body></html>") % (
-        CSS + MG.STORAGE_CSS + CONTROL_CSS + PAGE_CSS, diagnostics_html(data, ctrl, level), CONTROL_JS)
+        CSS + MG.STORAGE_CSS + CONTROL_CSS + PAGE_CSS + LOG_CSS, diagnostics_html(data, ctrl, level), CONTROL_JS)
     return UI.decorate(doc, "diag", "診斷", HELP_DIAG)
 
 
@@ -2571,6 +2576,142 @@ def storage_page(path):
            "</main></body></html>") % (CSS + MG.STORAGE_CSS + PAGE_CSS, body, note)
     return UI.decorate(doc, "clips" if path == "/manage" else "settings", "儲存空間",
                        "<p>顯示 NAS 上 TeslaCam 各資料夾的佔用容量與剩餘空間。</p>")
+
+
+
+# ---------------------------------------------------------------- diagnostics log: categories + disconnects + tap-to-expand
+LOG_CSS = """
+.banner-d>summary{cursor:pointer;list-style:none;min-height:44px;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.banner-d>summary::-webkit-details-marker{display:none}
+.banner-d .ld{font-size:12.5px;color:var(--mut);margin-top:6px;word-break:break-word}
+.loglist{background:var(--panel);border:1px solid var(--line);border-radius:18px;overflow:hidden}
+.lrow{border-bottom:1px solid var(--line)}
+.lrow:last-child{border-bottom:0}
+.lrow>summary,.lrow.plain{list-style:none;display:grid;grid-template-columns:92px minmax(0,1fr) auto;gap:10px;align-items:center;padding:11px 14px;min-height:46px}
+.lrow>summary{cursor:pointer;touch-action:manipulation}
+.lrow>summary::-webkit-details-marker{display:none}
+.lrow .lt{font-size:12px;color:var(--mut);font-variant-numeric:tabular-nums;white-space:nowrap}
+.lrow .lc{display:flex;align-items:center;gap:8px;min-width:0;font-size:14.5px;font-weight:500}
+.lrow .lc i{width:8px;height:8px;border-radius:50%;background:var(--mut);flex:none}
+.lrow.ok .lc i{background:var(--ok)}
+.lrow.bad .lc i{background:var(--bad)}
+.lrow.warn .lc i{background:var(--warn)}
+.lrow.off .lc i{background:var(--mut)}
+.lrow .lc span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lrow .ls{font-size:12px;color:var(--mut);white-space:nowrap}
+.lrow>summary:after{content:'\2304';color:var(--mut);font-size:14px;margin-left:6px;transition:transform .15s}
+.lrow[open]>summary:after{transform:rotate(180deg)}
+.lrow .ld{padding:0 14px 12px 116px;font-size:12.5px;color:var(--mut);line-height:1.6;word-break:break-word}
+.lrow .ld div{margin-top:2px}
+.lrow .ld code{font:11.5px ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap}
+@media (max-width:420px){.lrow>summary,.lrow.plain{grid-template-columns:78px minmax(0,1fr) auto;padding:10px 12px;gap:8px}.lrow .ld{padding-left:12px}.lrow .lc{font-size:14px}}
+"""
+
+
+def categorize_conn(ev):
+    """Return (short category label, kind) for an error connectivity event."""
+    txt = " ".join(str(ev.get(k) or "") for k in ("error", "detail")).lower()
+    fs = ev.get("failed_step") or ""
+    if any(k in txt for k in ("auth", "permission denied", "unauthori", "host key", "401", "403")):
+        return "驗證失敗", "bad"
+    if fs == "ssid_scan" or "no wi-fi ssid" in txt or "no ssid" in txt:
+        return "找不到 Wi-Fi", "bad"
+    if fs == "ssid_connected" or "wi-fi disconnected" in txt:
+        return "Wi-Fi 斷線", "bad"
+    if "timed out" in txt or "timeout" in txt:
+        return "連線逾時", "bad"
+    if fs == "tailscale_connected":
+        return "Tailscale 斷線", "bad"
+    if fs == "nas_connected":
+        return "NAS 無法連線", "bad"
+    return "其他錯誤", "bad"
+
+
+def _session_disconnects(data):
+    """Disconnect rows derived on the server from NAS transfer sessions and the Pi disconnect mark."""
+    out = []
+    ends = []
+    for s in data.get("sessions") or []:
+        st = s.get("status") or ""
+        if st == "running":
+            continue
+        end = s.get("end") or s.get("start")
+        files = s.get("files") or 0
+        if st == "stalled":
+            cat, kind = "Pi 休眠／失聯", "warn"
+        elif st in ("interrupted", "lost-end") or st.startswith("error("):
+            cat, kind = "傳輸中斷", "bad"
+        elif files == 0:
+            cat, kind = "無檔案待傳", "off"
+        else:
+            cat, kind = "同步完成", "ok"
+        det = ["來源：NAS 記錄的傳輸階段結束", "狀態：%s" % st, "連線時間：%s" % hd_zh(s.get("dur") or 0),
+               "傳輸：%d 檔 · %s" % (files, R.hb(s.get("bytes") or 0))]
+        if s.get("speed") is not None:
+            det.append("平均速度：%s" % speed_txt(s["speed"]))
+        p = s.get("plan")
+        if p:
+            det.append("完整度：%d / %d 檔" % (p.get("done_files", 0), p.get("files", 0)))
+        ends.append(end)
+        out.append(dict(ts=end, cat=cat, kind=kind, ssid=None, rssi=None, details=det, tier_note=""))
+    t = (data.get("marks") or {}).get("disconnect")
+    if t and not any(abs((e or 0) - t) <= 180 for e in ends):
+        out.append(dict(ts=t, cat="同步完成", kind="off", ssid=None, rssi=None,
+                        details=["來源：Pi 回報存檔結束（disconnect）"], tier_note=""))
+    return out
+
+
+def diag_log_html(data, ctrl, level="basic"):
+    lvl = "advanced" if level == "advanced" else "basic"
+    rows = []
+    if ctrl is not None:
+        for ev in ctrl.list_connectivity_events(level=lvl, limit=150 if lvl == "advanced" else 100):
+            step = ev.get("step") or ""
+            det = []
+            if step == "error":
+                cat, kind = categorize_conn(ev)
+                fstep = FAILED_STEP_ZH.get(ev.get("failed_step") or "unknown", ev.get("failed_step") or "未知")
+                det.append("原始分類：⑤ 錯誤 · %s" % fstep)
+            else:
+                cat, chip = CONN_STEP_LABELS.get(step, (step, ""))
+                kind = "ok" if chip == "ok" else ("warn" if chip == "warn" else "off")
+            if ev.get("error"):
+                det.append("錯誤：%s" % ev["error"])
+            if ev.get("detail") and ev.get("detail") != ev.get("error"):
+                det.append("說明：%s" % ev["detail"])
+            if ev.get("ssid"):
+                det.append("SSID：%s%s" % (ev["ssid"], (" · %d dBm" % int(ev["rssi_dbm"])) if ev.get("rssi_dbm") is not None else ""))
+            if ev.get("meta"):
+                det.append("meta: " + json.dumps(ev["meta"], ensure_ascii=False))
+            tier_note = ""
+            if lvl == "advanced":
+                tier_note = "基本" if ev.get("tier") == "basic" else "進階"
+            rows.append(dict(ts=ev.get("ts_epoch") or 0, cat=cat, kind=kind, ssid=ev.get("ssid"), rssi=ev.get("rssi_dbm"),
+                             details=det, tier_note=tier_note))
+    rows.extend(_session_disconnects(data))
+    rows.sort(key=lambda r: r["ts"], reverse=True)
+    rows = rows[:120 if lvl == "advanced" else 80]
+    if not rows:
+        return "<div class='panel muted' style='padding:14px 16px'>尚無連線紀錄</div>"
+    h = ["<div class='loglist' id='connlog-panel'>"]
+    for r in rows:
+        sig = ""
+        if r.get("rssi") is not None:
+            sig = "%d dBm" % int(r["rssi"])
+        elif r.get("ssid"):
+            sig = str(r["ssid"])
+        if r.get("tier_note"):
+            sig = (sig + " · " if sig else "") + r["tier_note"]
+        head = ("<span class='lt'>%s</span><span class='lc'><i></i><span>%s</span></span><span class='ls'>%s</span>"
+                % (esc(_fmt_ts_sec(r["ts"])), esc(r["cat"]), esc(sig)))
+        if r["details"]:
+            body = "".join(("<div><code>%s</code></div>" % esc(d[6:])) if d.startswith("meta: ") else ("<div>%s</div>" % esc(d))
+                           for d in r["details"])
+            h.append("<details class='lrow %s'><summary>%s</summary><div class='ld'>%s</div></details>" % (r["kind"], head, body))
+        else:
+            h.append("<div class='lrow plain %s'>%s</div>" % (r["kind"], head))
+    h.append("</div>")
+    return "".join(h)
 
 
 if __name__ == "__main__":
