@@ -2492,9 +2492,9 @@ def diagnostics_html(data, ctrl, level="basic"):
         if le.get("error"):
             parts.append(str(le["error"]))
         bcat = categorize_conn(le)[0]
-        bdet = "".join("<div>%s</div>" % esc(x) for x in parts[1:])
+        bdet = "".join("<div>%s</div>" % esc(_redact_ips(x)) for x in parts[1:])
         if le.get("detail") and le.get("detail") != le.get("error"):
-            bdet += "<div>%s</div>" % esc(le["detail"])
+            bdet += "<div>%s</div>" % esc(_redact_ips(le["detail"]))
         h.append("<details class='banner-bad banner-d'><summary><b>上次斷線步驟：%s</b> · %s <span class='muted'>%s</span></summary><div class='ld'>%s</div></details>"
                  % (esc(fstep), esc(bcat), esc(parts[0]), bdet or "<div>-</div>"))
 
@@ -2841,7 +2841,7 @@ def diag_log_html(data, ctrl, level="basic"):
         head = ("<span class='lt'>%s</span><span class='lc'><i></i><span>%s</span></span><span class='ls'>%s</span>"
                 % (esc(_fmt_ts_sec(r["ts"])), esc(r["cat"]), esc(sig)))
         if r["details"]:
-            body = "".join(("<div><code>%s</code></div>" % esc(d[6:])) if d.startswith("meta: ") else ("<div>%s</div>" % esc(d))
+            body = "".join(("<div><code>%s</code></div>" % esc(_redact_ips(d[6:]))) if d.startswith("meta: ") else ("<div>%s</div>" % esc(_redact_ips(d)))
                            for d in r["details"])
             h.append("<details class='lrow %s'><summary>%s</summary><div class='ld'>%s</div></details>" % (r["kind"], head, body))
         else:
@@ -3577,9 +3577,9 @@ def _diag_state_html(data, ctrl):
         if le.get("error"):
             parts.append(str(le["error"]))
         bcat = categorize_conn(le)[0]
-        bdet = "".join("<div>%s</div>" % esc(x) for x in parts[1:])
+        bdet = "".join("<div>%s</div>" % esc(_redact_ips(x)) for x in parts[1:])
         if le.get("detail") and le.get("detail") != le.get("error"):
-            bdet += "<div>%s</div>" % esc(le["detail"])
+            bdet += "<div>%s</div>" % esc(_redact_ips(le["detail"]))
         h.append("<details class='banner-bad banner-d'><summary><b>上次斷線步驟：%s</b> · %s <span class='muted'>%s</span></summary><div class='ld'>%s</div></details>"
                  % (esc(fstep), esc(bcat), esc(parts[0]), bdet or "<div>-</div>"))
     meta = data.get("ts_meta") or {}
