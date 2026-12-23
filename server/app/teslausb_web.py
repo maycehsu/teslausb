@@ -3165,7 +3165,7 @@ def session_cards_html(sessions):
         else:
             d.append(_info_row("pulse" if outcome == "live" else ("alert" if outcome == "pending" else "check"),
                                "green" if outcome in ("live", "success") else ("orange" if outcome == "pending" else "grey"),
-                               "連線結果", "連線中" if outcome == "live" else ("成功" if outcome == "success" else ("待確認" if outcome == "pending" else "已結束")),
+                               "連線結果", (title if title in ("傳輸中", "連線中") else "連線中") if outcome == "live" else ("成功" if outcome == "success" else ("待確認" if outcome == "pending" else "已結束")),
                                "ok" if outcome in ("live", "success") else ("warn" if outcome == "pending" else "off")))
         d.append(_info_row("clock", "blue", "時間區間", "%s（%s）" % (_full_range(s), _dur_zh(s.get("duration_sec")))))
         wsz = ssid or "—"
@@ -3181,7 +3181,9 @@ def session_cards_html(sessions):
         if rs in ("ok", "fail"):
             d.append(_info_row("sync", "red" if rs == "fail" else "green", "rsync (SSH)", "失敗" if rs == "fail" else "成功",
                                "bad" if rs == "fail" else "ok"))
-        if not failed and outcome != "pending" and s.get("end_reason") and s.get("end_reason") not in (title, "連線中"):
+        elif rs == "running":
+            d.append(_info_row("sync", "blue", "rsync (SSH)", "傳輸中", ""))
+        if not failed and outcome not in ("pending", "live") and s.get("end_reason") and s.get("end_reason") not in (title, "連線中"):
             d.append(_info_row("clock", "grey", "結束方式", s.get("end_reason"), "off"))
         d.append("</div>")
         d.append("<div class='dv-sec'>統計</div><div class='stat-card'><div class='stat-grid'>")

@@ -323,12 +323,26 @@ def _summarize(s, idx, n, nxt, daemon_connected, now, gap, daemon_status=None):
     reached_nas = nas_ok
 
     # ---- ongoing?
+    # A disconnect that was followed by a reconnect of the same (or a later) stage inside this
+    # session is not an end: e.g. a Server heartbeat timeout at 20:51:55, reconnected 20:52:18,
+    # and the upload kept running. Only an unrecovered explicit end stops the session being live.
+    end_recovered = False
+    if last_explicit is not None:
+        step = last_explicit.get("step") or ""
+        rec = {"nas_disconnected": ("nas_connected",),
+               "tailscale_disconnected": ("tailscale_connected", "nas_connected"),
+               "wifi_disconnected": ("ssid_connected", "tailscale_connected", "nas_connected")}.get(step, ())
+        idx = max(i for i, e in enumerate(evs) if e is last_explicit)
+        end_recovered = bool(rec) and any((e.get("step") or "") in rec for e in evs[idx + 1:])
     ongoing = False
-    if is_last and daemon_connected and not s["closed"] and not last_explicit:
+    if is_last and daemon_connected and not s["closed"] and (not last_explicit or end_recovered):
         if now - end <= STALE_SEC or transfer_running:
             ongoing = True
-        elif last_disc is None:
+        elif last_disc is None or end_recovered:
             ongoing = True
+    if is_last and daemon_connected and not s["closed"] and transfer_running:
+        # the Server is receiving this upload right now: the session is live whatever earlier events say
+        ongoing = True
 
     # ---- end reason
     if ongoing:
@@ -458,6 +472,8 @@ def _summarize(s, idx, n, nxt, daemon_connected, now, gap, daemon_status=None):
     ro = [e for e in evs if e.get("step") == "rsync_ok"]
     if res.get("failed_stage") == "rsync":
         rst = "fail"
+    elif res.get("ongoing") and "running" in nas_statuses:
+        rst = "running"
     elif ro or files > 0:
         rst = "ok"
     else:
@@ -683,7 +699,8 @@ def _classify_outcome(s, res, daemon_status):
     if failed_stage:
         outcome, title, kind = "failed", FAIL_TITLE[failed_stage], ("warn" if failed_stage == "wifi" else "bad")
     elif ongoing:
-        outcome, title, kind = "live", "連線中", "ok"
+        transferring = "running" in statuses or (daemon_status or {}).get("upload_state") == "uploading"
+        outcome, title, kind = "live", ("傳輸中" if transferring else "連線中"), "ok"
     elif succeeded:
         outcome = "success"
         title = "傳輸完成" if int(tr.get("files") or 0) > 0 else "無檔案待傳"
