@@ -444,6 +444,12 @@ def _summarize(s, idx, n, nxt, daemon_connected, now, gap, daemon_status=None):
     res = _build_result(s, start, end, end_ts, dur_to, ongoing, wifi_stage, ts_stage, nas_ok, nas_failed, st,
                         files, nbytes, tsum, tstate, nas_statuses, label, code, kind, tl)
     res["transfer"]["avg_bps"] = avg_bps
+    # plan of the upload (files the Pi planned to send) so an ongoing session can show 「已傳 X / Y 檔」
+    plans = [ns["plan"] for ns in s["nas"] if isinstance(ns.get("plan"), dict)]
+    if plans:
+        res["transfer"]["planned_files"] = int(plans[-1].get("files") or 0)
+        res["transfer"]["planned_bytes"] = int(plans[-1].get("bytes") or 0)
+        res["transfer"]["planned_done_files"] = int(plans[-1].get("done_files") or 0)
     res.update(_classify_outcome(s, res, daemon_status))
     _apply_rsync_and_pending(s, res, is_last, daemon_connected)
     res.update(_tailscale_path(s, res, is_last, daemon_status))

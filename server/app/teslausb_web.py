@@ -813,6 +813,7 @@ def live_panel(v):
     if v["failed_connections"]: sub += " · 已中斷 %d 次後續傳" % v["failed_connections"]
     h = ["<h2>即時傳輸</h2><div class='panel'>"]
     h.append("<div style='display:flex;gap:10px;align-items:center;flex-wrap:wrap'>%s <span class='muted'>%s · 本次開始 %s</span></div>" % (chip, esc(sub), esc(hm(v["session_start"]))))
+    h.append("<div class='muted fc' style='margin-top:6px'>%s</div>" % esc(live_files_txt(v)))
     if st == "running": rate = "%.2f MB/s" % v["rate_MBps"]; rsub = "平均 %s" % (("%.2f MB/s" % v["avg_MBps"]) if v["avg_MBps"] else "-")
     elif st == "stalled": rate = "0 MB/s"; rsub = "斷線前 %.2f MB/s" % v["rate_last_MBps"]
     elif st == "interrupted": rate = "—"; rsub = "斷線前 %.2f MB/s" % v["rate_last_MBps"]
@@ -2302,6 +2303,34 @@ def status_strip(data, ctrl):
     return "<div class='strip'><div class='dots'>%s</div>%s</div>" % ("".join(cells), btn if ctrl is not None else "")
 
 
+def live_files_txt(v):
+    """File count of the live transfer: 「已傳 X / Y 檔」 when the Pi sent a plan with files, else 「已傳 X 檔」 (never 「0 / 0」)."""
+    done = int(v.get("done_files") or 0)
+    total = v.get("planned_files")
+    if total is not None and int(total) > 0:
+        return "已傳 %d / %d 檔" % (min(done, int(total)), int(total))
+    return "已傳 %d 檔" % done
+
+
+def _session_files_txt(s):
+    """Transfer summary of a connection session; an ongoing session whose transfer has a plan shows 「已傳 X / Y 檔」."""
+    tr = s.get("transfer") or {}
+    base = tr.get("summary") or "—"
+    total = tr.get("planned_files")
+    if not s.get("ongoing") or not total or int(total) <= 0:
+        return base
+    files = int(tr.get("files") or 0)
+    done = int(tr["planned_done_files"]) if tr.get("planned_done_files") is not None else files
+    done = min(done, int(total))
+    fc = "已傳 %d / %d 檔" % (done, int(total))
+    m = re.match(r"已傳 \d+ 檔", base)
+    if files > 0 and m:
+        return fc + base[m.end():]
+    if files == 0:
+        return base + " · " + fc if base not in ("—", "") else fc
+    return base
+
+
 def live_card(v, data):
     hm = lambda t: time.strftime("%H:%M", time.localtime(t)) if t else "-"
     ss = data["sessions"]
@@ -2330,13 +2359,14 @@ def live_card(v, data):
         esc(hm(v["session_start"])), chip, big, esc(sub))]
     if v["planned_files"] is not None:
         cls = "bad" if st == "interrupted" else "run"
-        h.append("<div class='pbar %s'><i style='width:%.1f%%'></i></div><div class='sub2'>%.0f%% · 已傳 %s / %s</div>" % (
-            cls, v["pct_bytes"], v["pct_bytes"], esc(R.hb(v["done_bytes"])), esc(R.hb(v["planned_bytes"]))))
+        h.append("<div class='pbar %s'><i style='width:%.1f%%'></i></div><div class='sub2'>%.0f%% · 已傳 %s / %s · <span class='fc'>%s</span></div>" % (
+            cls, v["pct_bytes"], v["pct_bytes"], esc(R.hb(v["done_bytes"])), esc(R.hb(v["planned_bytes"])), esc(live_files_txt(v))))
         h.append("<div class='tiles'><div><div class='k'>預計</div><div class='v'>%d 個事件</div></div>"
                  "<div><div class='k'>已完成</div><div class='v'>%d 個事件</div></div>"
                  "<div><div class='k'>未完成</div><div class='v'>%d 個事件</div></div></div>" % (
                      v["planned_events"], v["done_events"], v["remaining_events"]))
     else:
+        h.append("<div class='sub2 fc'>%s · %s</div>" % (esc(live_files_txt(v)), esc(R.hb(v["done_bytes"]))))
         h.append("<div class='tiles'><div><div class='k'>已傳完</div><div class='v'>%d 檔</div></div>"
                  "<div><div class='k'>資料量</div><div class='v'>%s</div></div><div></div></div>" % (v["done_files"], esc(R.hb(v["done_bytes"]))))
     cur = v.get("current")
@@ -3142,7 +3172,7 @@ def session_cards_html(sessions):
         if rssi is not None:
             wsz += " · %d dBm" % int(rssi)
         d.append(_info_row("wifi", "blue" if ssid else "grey", "Wi-Fi", wsz))
-        d.append(_info_row("files", "green" if tstate == "files" else "grey", "傳輸", tr.get("summary") or "—"))
+        d.append(_info_row("files", "green" if tstate == "files" else "grey", "傳輸", _session_files_txt(s)))
         if s.get("pending_reason"):
             d.append(_info_row("alert", "orange", "中斷原因", "尚未確認：Server 看到傳輸開始後連線中斷，等 Pi 下次連線上傳紀錄後更新", "warn"))
         if s.get("ts_path_label"):
@@ -3206,7 +3236,7 @@ def session_cards_html(sessions):
                 tone, _isvg(GI[ic]), esc(title), esc(sub), esc(_md_hm(s["start_ts"])),
                 fail_line + fail_txt,
                 _isvg(GI["wifi"]), esc(wifi_txt),
-                _isvg(GI["files"]), esc(tr.get("summary") or "—"),
+                _isvg(GI["files"]), esc(_session_files_txt(s)),
                 _isvg(GI["clock"]), esc(_dur_zh(s.get("duration_sec"))),
                 "".join(d)))
     return "<div id='connlog-panel'>" + fold_older(cards, "scards") + "</div>"
@@ -3458,7 +3488,7 @@ def overview_html(data, days, n, ctrl=None):
     for s in sessions[:8]:
         title, kind, outcome = session_status(s)
         minis.append("<a class='mini' href='/diagnostics' data-outcome='%s'><div class='mt'>%s</div><div class='mv'>%s</div><div class='ms %s'>%s</div></a>" % (
-            esc(outcome), esc(_full_range(s)), esc((s.get("transfer") or {}).get("summary") or "—"), esc(kind), esc(title)))
+            esc(outcome), esc(_full_range(s)), esc(_session_files_txt(s)), esc(kind), esc(title)))
     if not minis:
         for s in reversed(data["sessions"][-8:]):
             minis.append("<a class='mini' href='/diagnostics'><div class='mt'>%s</div><div class='mv'>%s</div><div class='ms'>%d 檔</div></a>" % (
