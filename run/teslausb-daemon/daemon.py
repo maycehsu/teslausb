@@ -911,7 +911,9 @@ class DaemonController:
         except Exception as e:
             return False, "tailscale ping %s error: %s" % (peer, e)
         text = "\n".join(x for x in (out, err) if x)
-        if rc == 0 and "pong" in text.lower():
+        # `tailscale ping` exits 1 with "direct connection not established" even when the peer
+        # answered via DERP relay; a pong line means the Tailscale data path works.
+        if "pong from" in text.lower():
             pong = next((ln.strip() for ln in text.splitlines() if "pong" in ln.lower()), "pong")
             return True, pong
         reason = " ".join(ln.strip() for ln in text.splitlines() if ln.strip() and "pong" not in ln.lower())
