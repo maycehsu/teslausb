@@ -268,7 +268,9 @@ def _summarize(s, idx, n, nxt, daemon_connected, now, gap):
             rk = "wifi"
         elif files > 0:
             rk = "sync_done"
-        elif reached_nas and s["marks"]:
+        elif reached_nas and (s["marks"] or (nas_statuses and all(st == "ok" for st in nas_statuses)
+                                             and not any(_disc_kind(e) for e in evs)
+                                             and (not evs or _f(evs[-1].get("ts_epoch"), 0) - max(_f(ns.get("end"), 0) for ns in s["nas"]) <= 180))):
             rk = "no_files"
         elif reached_nas and daemon_connected is None and not evs:
             rk = "no_files"
