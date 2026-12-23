@@ -468,15 +468,11 @@ def storage_panel(mon_base, manage_link=False):
         rows.append("<div class='srow sub'><span>RecentClips</span><b>%s</b><span class='muted'>%d 檔</span></div>" % (hb(s["recent"]["bytes"]), s["recent"]["files"]))
     t = s["trash"]
     rows.append("<div class='srow'><span>垃圾桶</span><b>%s</b><span class='muted'>%d 批</span></div>" % (hb(t["bytes"]), t["batches"]))
-    v = s["volume"]
+    # Never show the host filesystem total/free size: the server may run anywhere and the host disk is not the archive quota.
     q = s.get("quota")
     if q:
-        rows.append("<div class='srow'><span>封存配額</span><b>已用 %s / %s（%.1f%%）</b><span class='muted'>剩餘 %s</span></div>%s" % (
+        rows.append("<div class='srow'><span>儲存配額</span><b>已用 %s / %s（%.1f%%）</b><span class='muted'>剩餘配額 %s</span></div>%s" % (
             hb(q["used"]), hb(q["bytes"]), q["pct"], hb(q["free"]), _bar(min(q["used"], q["bytes"]), q["bytes"])))
-        if v:
-            rows.append("<div class='srow sub'><span>NAS 磁碟</span><b>剩 %s</b><span class='muted'>共 %s</span></div>" % (hb(v["free"]), hb(v["total"])))
-    elif v:
-        rows.append("<div class='srow'><span>儲存空間</span><b>剩 %s</b><span class='muted'>共 %s</span></div>%s" % (hb(v["free"]), hb(v["total"]), _bar(v["used"], v["total"])))
     rows.append("<div class='srow'><span>Pi 行車紀錄碟 / /backingfiles</span><b class='muted'>未知</b><span class='muted'>Pi 目前沒有回報容量</span></div>")
     link = " <a href='/manage'>管理影片 / 垃圾桶 →</a>" if manage_link else ""
     return ("<h2>儲存空間 <small>目前佔用容量%s</small></h2><div class='panel storage'>%s</div>" % (link, "".join(rows)))

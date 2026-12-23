@@ -27,7 +27,7 @@ REASON = {
     "no_files": ("無檔案待傳", "ok", "no_files"),
     "wifi": ("Wi-Fi 斷線（車子移動）", "warn", "wifi_disconnected"),
     "tailscale": ("Tailscale 問題", "bad", "tailscale_problem"),
-    "nas": ("NAS 問題", "bad", "nas_problem"),
+    "nas": ("Server 問題", "bad", "nas_problem"),
     "sleep": ("Pi 休眠／斷電", "warn", "pi_sleep"),
     "interrupted": ("傳輸中斷", "bad", "transfer_interrupted"),
     "unknown": ("已結束", "off", "ended"),
@@ -37,16 +37,16 @@ STEP_ZH = {
     "ssid_scan": "掃描 SSID",
     "ssid_connected": "連上 Wi-Fi",
     "tailscale_connected": "連上 Tailscale",
-    "nas_connected": "連上 NAS",
+    "nas_connected": "連上 Server",
     "wifi_disconnected": "Wi-Fi 斷線",
     "tailscale_disconnected": "Tailscale 斷線",
-    "nas_disconnected": "NAS 斷線",
+    "nas_disconnected": "Server 斷線",
     "pi_sleep": "Pi 休眠／斷電",
     "power_off": "Pi 休眠／斷電",
     "wifi_rssi_update": "訊號更新",
     "ssid_scan_detail": "掃描明細",
     "tailscale_detail": "Tailscale 明細",
-    "nas_retry": "NAS 重試",
+    "nas_retry": "Server 重試",
     "daemon_start": "Daemon 啟動",
 }
 
@@ -73,7 +73,7 @@ def _label(ev):
     if step == "error":
         fs = ev.get("failed_step") or ""
         return {"ssid_scan": "找不到 Wi-Fi", "ssid_connected": "Wi-Fi 斷線",
-                "tailscale_connected": "Tailscale 錯誤", "nas_connected": "NAS 錯誤"}.get(fs, "錯誤")
+                "tailscale_connected": "Tailscale 錯誤", "nas_connected": "Server 錯誤"}.get(fs, "錯誤")
     return STEP_ZH.get(step, step)
 
 
@@ -391,11 +391,11 @@ def _summarize(s, idx, n, nxt, daemon_connected, now, gap, daemon_status=None):
         })
     for ns in s["nas"]:
         tl.append({"ts": _f(ns.get("start")), "source": "nas", "step": "transfer_start", "tier": "basic",
-                   "label": "NAS 傳輸開始", "detail": "", "error": None})
+                   "label": "Server 傳輸開始", "detail": "", "error": None})
         stt = ns.get("status") or ""
         if stt != "running":
             tl.append({"ts": _f(ns.get("end")), "source": "nas", "step": "transfer_end", "tier": "basic",
-                       "label": {"ok": "NAS 傳輸結束", "stalled": "NAS 傳輸停滯"}.get(stt, "NAS 傳輸中斷" if (stt in ("interrupted", "lost-end") or stt.startswith("error(")) else "NAS 傳輸結束"),
+                       "label": {"ok": "Server 傳輸結束", "stalled": "Server 傳輸停滯"}.get(stt, "Server 傳輸中斷" if (stt in ("interrupted", "lost-end") or stt.startswith("error(")) else "Server 傳輸結束"),
                        "detail": "%d 檔 · %s · %s" % (int(ns.get("files") or 0), _mb(ns.get("bytes")), stt), "error": None})
     for m in s["marks"]:
         tl.append({"ts": m, "source": "nas", "step": "pi_disconnect_mark", "tier": "basic",
@@ -434,9 +434,9 @@ def _build_result(s, start, end, end_ts, dur_to, ongoing, wifi_stage, ts_stage, 
 
 
 
-STAGE_ZH = {"wifi": "Wi-Fi", "tailscale": "Tailscale", "nas": "NAS", "transfer": "傳輸"}
+STAGE_ZH = {"wifi": "Wi-Fi", "tailscale": "Tailscale", "nas": "Server", "transfer": "傳輸"}
 FAIL_TITLE = {"wifi": "Wi-Fi 連線失敗", "tailscale": "Tailscale 連線失敗",
-              "nas": "NAS 連線失敗", "transfer": "傳輸中斷"}
+              "nas": "Server 連線失敗", "transfer": "傳輸中斷"}
 
 
 def _ev_reason(e):
@@ -518,7 +518,7 @@ def _classify_outcome(s, res, daemon_status):
                 reason = ""
     if failed_stage and not reason:
         reason = {"wifi": "Wi-Fi 未能連上或中途斷線", "tailscale": "Tailscale 未能建立連線",
-                  "nas": "無法連上 NAS", "transfer": "傳輸中斷"}[failed_stage]
+                  "nas": "無法連上 Server", "transfer": "傳輸中斷"}[failed_stage]
 
     succeeded = (transfer_ok or (reached_nas and not transfer_bad)) and not failed_stage
     if ongoing and not failed_stage:

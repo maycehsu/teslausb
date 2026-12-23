@@ -124,7 +124,7 @@ function renderList(j){
   $('#tabs').innerHTML=tabs.filter(function(t){return t[0]==='all'||cnt[t[0]]}).map(function(t){return '<button data-f="'+t[0]+'" class="'+(filter===t[0]?'on':'')+'">'+t[1]+' <span class="muted">'+cnt[t[0]]+'</span></button>'}).join('');
   $$('#tabs button').forEach(function(b){b.onclick=function(){filter=b.getAttribute('data-f');renderList(j)}});
   if(j.error){$('#evs').innerHTML='<div class="err">'+esc(j.error)+'</div>';return}
-  if(!evs.length){$('#evs').innerHTML='<div class="panel empty">NAS 上還沒有行車紀錄影片。<br>teslausb 上傳後，哨兵與保存的事件會出現在這裡。<div class="muted" style="margin-top:6px">資料夾：'+esc(j.root)+'</div></div>';return}
+  if(!evs.length){$('#evs').innerHTML='<div class="panel empty">Server 上還沒有行車紀錄影片。<br>teslausb 上傳後，哨兵與保存的事件會出現在這裡。<div class="muted" style="margin-top:6px">資料夾：'+esc(j.root)+'</div></div>';return}
   var h='';
   ['sentry','saved','recent'].forEach(function(k){
     if(filter!=='all'&&filter!==k)return;
@@ -360,7 +360,7 @@ var expTimer=null;
 function expRender(id,j){
   var box=$('#exp'); if(!box)return; if(!j.available){box.style.display='none';return}
   box.style.display='block';
-  var h='<div class="k">匯出合併影片</div><div style="margin:6px 0">把前／後／左／右四個鏡頭合成一支 2×2 的 MP4（在 NAS 上轉檔，較慢，完成後可下載）。</div>';
+  var h='<div class="k">匯出合併影片</div><div style="margin:6px 0">把前／後／左／右四個鏡頭合成一支 2×2 的 MP4（在 Server 上轉檔，較慢，完成後可下載）。</div>';
   if(j.state==='running')h+='<div class="bar-wrap"><div class="bar-fill" style="width:'+Math.round((j.progress||0)*100)+'%"></div></div><div class="muted" style="margin-top:6px">轉檔中… '+Math.round((j.progress||0)*100)+'%</div>';
   else if(j.state==='done')h+='<a class="abtn primary" href="/cam/export/file?id='+encodeURIComponent(id)+'&dl=1" download>⬇ 下載合併影片（'+((j.size||0)/1048576).toFixed(1)+' MB）</a>';
   else h+=(j.state==='error'?'<div class="msg bad">上次失敗：'+esc(j.error||'')+'</div>':'')+'<button class="abtn" id="expgo">開始匯出</button>';
@@ -398,22 +398,19 @@ def _storage_bar():
         s = MG.storage(None)
     except Exception:
         return ""
-    v = s.get("volume")
+    # Never show the host filesystem total/free size (see manage.storage_panel).
     q = s.get("quota")
     tc = s["teslacam"]
+    bar = ""
     if q and q.get("bytes"):
         pct = q["pct"]
-        left = "<span>已用 <b>%s</b> / %s（%.1f%%）</span><span class='muted'>剩餘 %s</span>" % (
+        left = "<span>已用 <b>%s</b> / %s（%.1f%%）</span><span class='muted'>剩餘配額 %s</span>" % (
             MG.hb(q["used"]), MG.hb(q["bytes"]), pct, MG.hb(q["free"]))
+        bar = "<div class='sbar'><i style='width:%.1f%%'></i></div>" % min(100.0, pct)
     else:
-        if v and v.get("total"):
-            pct = 100.0 * v["used"] / v["total"]
-            right = "剩餘 %s" % MG.hb(v["free"])
-        else:
-            pct, right = 0, ""
-        left = "<span>TeslaCam <b>%s</b></span><span class='muted'>%s</span>" % (MG.hb(tc["bytes"]), right)
+        left = "<span>已用 <b>%s</b></span><span class='muted'>TeslaCam</span>" % MG.hb(tc["bytes"])
     return ("<div class='cambar'><div class='sb'><div class='row'>%s</div>"
-            "<div class='sbar'><i style='width:%.1f%%'></i></div></div><a href='/manage'>儲存空間 ›</a></div>" % (left, min(100.0, pct)))
+            "%s</div><a href='/manage'>儲存空間 ›</a></div>" % (left, bar))
 
 
 def cam_page(css, esc, root, origin_note=""):
@@ -421,13 +418,13 @@ def cam_page(css, esc, root, origin_note=""):
     doc = ("<!doctype html><html lang='zh-Hant'><head><meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'><meta name='color-scheme' content='dark'>"
             "<meta name='theme-color' content='#0b0f14'><title>行車紀錄 · TeslaUSB</title><style>" + css + CAM_CSS + "</style></head><body><main>"
-            "<header class='top'><div><h1>🎥 行車紀錄</h1><div class='sub'>直接讀取 NAS 上的影片，不需要上傳 · 多鏡頭同步播放</div></div>"
+            "<header class='top'><div><h1>🎥 行車紀錄</h1><div class='sub'>直接讀取 Server 上的影片，不需要上傳 · 多鏡頭同步播放</div></div>"
             "<nav class='nav'><a href='/'>監控</a><a class='on' href='/cam'>行車紀錄</a></nav></header>"
             + _storage_bar() +
             "<div id='camapp'></div>"
             "<footer>影片資料夾：" + esc(root) + "（唯讀）。時間為台北時間；鏡頭時間以檔名為準，各段長度讀自 MP4。" + origin_note + "</footer>"
             "</main><script>" + CAM_JS + "</script></body></html>")
     return UI.decorate(doc, "clips", "影片",
-                       "<p>直接讀取 NAS 上的影片，不需要上傳。點任一鏡頭可放大；所有鏡頭依同一時鐘同步播放。</p>"
+                       "<p>直接讀取 Server 上的影片，不需要上傳。點任一鏡頭可放大；所有鏡頭依同一時鐘同步播放。</p>"
                        "<p>刪除與垃圾桶功能目前暫停開放；儲存空間可在「儲存空間」頁查看。</p>",
                        extra_css=CAM_SHELL_CSS)

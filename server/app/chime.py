@@ -334,7 +334,7 @@ def _produce(path, a, mode, db, convert, dst):
             return True
         raise ValueError("file does not meet Tesla's requirements (%s); use Convert & apply" % "; ".join(a["notes"]))
     if not FFMPEG:
-        raise ValueError("NAS 上找不到 ffmpeg，無法調整音量")
+        raise ValueError("Server 上找不到 ffmpeg，無法調整音量")
     src_ok = a["verdict"] == "ok"
     if mode == "max":
         before = peak_db(path)

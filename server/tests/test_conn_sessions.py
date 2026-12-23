@@ -88,7 +88,7 @@ class SessionAggregationTest(unittest.TestCase):
                               ev(30, "nas_disconnected", error="timed out")]
         ss = CS.build_sessions(evs, [], {}, daemon_connected=False, now=T0 + 4000)
         s = ss[0]
-        self.assertEqual(s["end_reason"], "NAS 問題")
+        self.assertEqual(s["end_reason"], "Server 問題")
         self.assertEqual(s["nas"]["status"], "fail")
         self.assertEqual(s["tailscale"]["status"], "ok")
 
@@ -245,7 +245,7 @@ class OverallOutcomeTest(unittest.TestCase):
         evs = cycle(0)[:3] + [ev(30, "error", failed_step="nas_connected", error="timed out"),
                               ev(30, "nas_disconnected", error="timed out")]
         s = CS.build_sessions(evs, [], {}, daemon_connected=False, now=T0 + 9000)[0]
-        self.assertEqual((s["outcome"], s["failed_stage"], s["status_title"]), ("failed", "nas", "NAS 連線失敗"))
+        self.assertEqual((s["outcome"], s["failed_stage"], s["status_title"]), ("failed", "nas", "Server 連線失敗"))
         self.assertIn("timed out", s["failure_reason"])
 
     def test_transfer_interrupted(self):

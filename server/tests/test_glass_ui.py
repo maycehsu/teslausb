@@ -63,7 +63,7 @@ class GlassPagesTest(PwaDashboardTest):
     def test_overview_hero_kpis_and_shortcuts(self):
         html = self.req("GET", "/")[2].decode()
         main = html.split("id='helpsheet'")[0]
-        for needle in ("class='hero'", "TeslaUSB", "Pi Zero 2 W · DS918+", "class='kpi3'", "TeslaCam 已用",
+        for needle in ("class='hero'", "TeslaUSB", "Pi Zero 2 W · Server", "class='kpi3'", "TeslaCam 已用",
                        "最近活動", "class='short4'", "影片庫", "連線診斷", "最近一次同步", "系統設定", "id='pausebtn'"):
             self.assertIn(needle, main, needle)
         self.assertEqual(main.count("class='short'"), 4)

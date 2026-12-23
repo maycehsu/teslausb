@@ -717,7 +717,7 @@ def plan_cell(s):
     elif left_f > 0:
         h.append("<div class='muted' style='color:var(--warn)'>有 %s 未傳（可能已不在來源）</div>" % esc(left_txt))
     if p["retimed"]:
-        h.append("<div class='muted'>另 %d 檔已在 NAS，僅更新時間（不需傳資料）</div>" % p["retimed"])
+        h.append("<div class='muted'>另 %d 檔已在 Server，僅更新時間（不需傳資料）</div>" % p["retimed"])
     return "".join(h)
 
 
@@ -837,7 +837,7 @@ def live_panel(v):
         nm = cur["name"]
         pct = cur["pct"]
         if cur["kind"] == "T":
-            line = "核對中（已在 NAS，不需傳資料）"
+            line = "核對中（已在 Server，不需傳資料）"
         elif pct is not None:
             line = "%s / %s（%.0f%%）" % (R.hb(cur["bytes"]), R.hb(cur["size"]), pct)
         else:
@@ -847,9 +847,9 @@ def live_panel(v):
                  "<div class='pbar %s'><i style='width:%.1f%%'></i></div><div class='muted'>%s</div></div>" % (
                      "目前檔案" if st in ("running", "stalled") else "中斷時的檔案", esc(nm), "bad" if st == "interrupted" else "run", min(100.0, pct or 0.0), esc(line)))
     notes = []
-    if v["retimed_files"]: notes.append("另有 %d 檔已在 NAS，只更新時間（不需傳資料）" % v["retimed_files"])
-    if v["stale_partials"]["files"]: notes.append("NAS 暫存的續傳檔 %d 個 / %s（等下次連線續傳）" % (v["stale_partials"]["files"], R.hb(v["stale_partials"]["bytes"])))
-    if st == "interrupted": notes.append("NAS 偵測到連線中斷；上面的數字是斷線前已完整傳完的部分，Pi 重新連上後會續傳")
+    if v["retimed_files"]: notes.append("另有 %d 檔已在 Server，只更新時間（不需傳資料）" % v["retimed_files"])
+    if v["stale_partials"]["files"]: notes.append("Server 暫存的續傳檔 %d 個 / %s（等下次連線續傳）" % (v["stale_partials"]["files"], R.hb(v["stale_partials"]["bytes"])))
+    if st == "interrupted": notes.append("Server 偵測到連線中斷；上面的數字是斷線前已完整傳完的部分，Pi 重新連上後會續傳")
     if notes: h.append("<div class='muted' style='margin-top:8px'>%s</div>" % esc("；".join(notes)))
     h.append("</div>")
     return "".join(h)
@@ -956,7 +956,7 @@ def live_html(data, days, n, stats_open=False, recent_open=False, wifi_open=Fals
              ('<span class="badge off"><i></i>離線</span>' if on is False else '<span class="badge"><i></i>未知</span>'))
     cands = [t for t in (data.get("last_seen"), data["marks"]["connect"], data["marks"]["disconnect"], last["end"] if last else None) if t]
     seen = "現在" if on else (ago(max(cands), now) if cands else "尚無紀錄")
-    h.append("<h2>連線狀態 <small>teslausb → NAS</small></h2>")
+    h.append("<h2>連線狀態 <small>teslausb → Server</small></h2>")
     ts_meta = data.get("ts_meta") or {}
     ts_sub_parts = []
     if ts_meta.get("hostname"):
@@ -982,7 +982,7 @@ def live_html(data, days, n, stats_open=False, recent_open=False, wifi_open=Fals
                      "目前連線" if (running or stalled) else "最近一次傳輸", status_chip(last["status"]), esc(fmt_short(last["start"])),
                      esc(hd_zh(last["dur"] if not running else now - last["start"])), esc(R.hb(last["bytes"])), last["files"], esc(speed_txt(last["speed"])), plan_cell(last)))
         if stalled:
-            h.append('<div class="panel muted" style="margin-top:8px">傳輸已中斷：Pi 離線，且 %s 之後沒有收到新資料。已傳的 %s（%d 個檔案）保留在 NAS，Pi 重新連線後會自動續傳。</div>' % (
+            h.append('<div class="panel muted" style="margin-top:8px">傳輸已中斷：Pi 離線，且 %s 之後沒有收到新資料。已傳的 %s（%d 個檔案）保留在 Server，Pi 重新連線後會自動續傳。</div>' % (
                 esc(fmt_short(last.get("last_progress") or last["end"])), esc(R.hb(last["bytes"])), last["files"]))
     else:
         h.append('<div class="panel muted">尚無傳輸紀錄。等 Pi 第一次上傳後會顯示在這裡。</div>')
@@ -1077,7 +1077,7 @@ def wifi_chart_svg(rows):
         out.append('<polyline class="wl" points="%s"/>' % " ".join("%.1f,%.1f" % p for p in line))
     for r in pts:
         if r["ssid"] != "-" and r["sig"] is not None:
-            out.append('<circle class="wd" cx="%.1f" cy="%.1f" r="2.6"><title>%s %s %d dBm，NAS %s</title></circle>' % (
+            out.append('<circle class="wd" cx="%.1f" cy="%.1f" r="2.6"><title>%s %s %d dBm，Server %s</title></circle>' % (
                 X(r["t"]), Y(r["sig"]), esc(fmt_short(r["t"])), esc(r["ssid"]), r["sig"], "可連" if r["nas"] == "up" else "不可連"))
     ly = H - 6
     out.append('<line class="wl" x1="%d" y1="%d" x2="%d" y2="%d"/><text class="ax" x="%d" y="%d" font-size="11">訊號強度</text>' % (L, ly - 4, L + 20, ly - 4, L + 25, ly))
@@ -1091,16 +1091,16 @@ CONN_STEP_LABELS = {
     "ssid_scan": ("① 掃描 SSID", ""),
     "ssid_connected": ("② 連上 SSID", "ok"),
     "tailscale_connected": ("③ 連上 Tailscale", "ok"),
-    "nas_connected": ("④ 連上 NAS", "ok"),
+    "nas_connected": ("④ 連上 Server", "ok"),
     "error": ("⑤ 錯誤", "bad"),
     "wifi_rssi_update": ("訊號更新", ""),
     "ssid_scan_detail": ("掃描明細", ""),
     "tailscale_detail": ("Tailscale 明細", ""),
-    "nas_retry": ("NAS 重試", "warn"),
+    "nas_retry": ("Server 重試", "warn"),
     "daemon_start": ("Daemon 啟動", ""),
     "wifi_disconnected": ("Wi-Fi 斷線", "bad"),
     "tailscale_disconnected": ("Tailscale 斷線", "bad"),
-    "nas_disconnected": ("NAS 斷線", "bad"),
+    "nas_disconnected": ("Server 斷線", "bad"),
     "pi_sleep": ("Pi 休眠／斷電", "warn"),
     "power_off": ("Pi 休眠／斷電", "warn"),
 }
@@ -1109,7 +1109,7 @@ FAILED_STEP_ZH = {
     "ssid_scan": "掃描 SSID",
     "ssid_connected": "連上 SSID",
     "tailscale_connected": "連上 Tailscale",
-    "nas_connected": "連上 NAS",
+    "nas_connected": "連上 Server",
     "unknown": "未知步驟",
 }
 
@@ -1212,11 +1212,11 @@ def wifi_html(data, wifi_open=False, ctrl=None, conn_level="basic"):
              "<div><div class='k'>最後紀錄</div><div class='v' style='font-size:15px'>%s</div></div>"
              "<div><div class='k'>當時 SSID</div><div class='v' style='font-size:15px'>%s</div></div>"
              "<div><div class='k'>訊號</div><div class='v' style='font-size:15px'>%s</div></div>"
-             "<div><div class='k'>NAS</div><div class='v' style='font-size:15px'>%s</div></div></div></div>" % (
+             "<div><div class='k'>Server</div><div class='v' style='font-size:15px'>%s</div></div></div></div>" % (
                  esc(fmt_short(last["t"])), esc("斷線（未連上 Wi-Fi）" if last["ssid"] == "-" else last["ssid"]),
                  esc(_sig(last["sig"])), "可連" if last["nas"] == "up" else "不可連"))
     h.append(wifi_chart_svg(rows))
-    h.append("<div class='panel wrap' style='padding:4px 6px;margin-top:10px'><table class='sess'><tr><th class='l'>開始 / 結束</th><th class='l'>SSID</th><th>時長</th><th>訊號 最小 / 平均 / 最大</th><th class='l'>NAS</th></tr>")
+    h.append("<div class='panel wrap' style='padding:4px 6px;margin-top:10px'><table class='sess'><tr><th class='l'>開始 / 結束</th><th class='l'>SSID</th><th>時長</th><th>訊號 最小 / 平均 / 最大</th><th class='l'>Server</th></tr>")
     for sg in reversed(segs[-60:]):
         if sg["kind"] == "conn":
             name = esc(sg["ssid"])
@@ -1237,7 +1237,7 @@ def wifi_html(data, wifi_open=False, ctrl=None, conn_level="basic"):
         h.append("<tr><td class='l'>%s<div class='muted'>至 %s</div></td><td class='l'>%s</td><td>%s</td><td>%s</td><td class='l'>%s</td></tr>" % (
             esc(fmt_short(sg["start"])), end, name, esc(hd_zh(sg["dur"])), esc(sig), nas))
     h.append("</table></div>")
-    h.append("<p class='muted'>Pi 每 15 秒檢查一次 Wi-Fi，SSID 或 NAS 連線狀態改變時記一筆，平常每 5 分鐘記一次；紀錄在 Pi 下次連上 NAS 時帶回。時間是 Pi 的時鐘（離線時可能略有誤差）。共 %d 筆紀錄。</p>" % len(rows))
+    h.append("<p class='muted'>Pi 每 15 秒檢查一次 Wi-Fi，SSID 或 Server 連線狀態改變時記一筆，平常每 5 分鐘記一次；紀錄在 Pi 下次連上 Server 時帶回。時間是 Pi 的時鐘（離線時可能略有誤差）。共 %d 筆紀錄。</p>" % len(rows))
     h.append(FOLD_END)
     return "".join(h)
 
@@ -1279,7 +1279,7 @@ def applied_html(st, local_ok=True):
     if st["state"] == "installed":
         sync = "<span class='chip ok'>已安裝在 Pi（%s）</span>" % esc(fmt_ts(st["installed_at"]))
     else:
-        sync = "<span class='chip warn'>等待 Pi 下載</span> <span class='muted'>teslausb 下次連上 NAS 時下載，存檔結束後安裝</span>"
+        sync = "<span class='chip warn'>等待 Pi 下載</span> <span class='muted'>teslausb 下次連上 Server 時下載，存檔結束後安裝</span>"
     return ("<div class='applied' data-src='/chime/active.wav?v=%s'><button class='pbtn' type='button' aria-label='試聽目前套用的音效'><span class='ic-play'>▶</span><span class='ic-stop'>■</span></button>"
             "<div class='meta'><div class='k'>目前套用的鎖車音效</div><div class='name'>已套用：%s（%s）%s</div>"
             "<div class='muted'>%s · %s · %.1f 秒 · 套用於 %s</div><div style='margin-top:6px'>%s</div>"
@@ -1309,7 +1309,7 @@ def vol_html(f, sel_value="0"):
 
 def chime_section(local):
     if not local:
-        return "<h2>鎖車音效</h2><div class='panel muted'>只有在 NAS 本機執行時才能選擇鎖車音效。</div>"
+        return "<h2>鎖車音效</h2><div class='panel muted'>只有在 Server 本機執行時才能選擇鎖車音效。</div>"
     st = CH.status(); files = CH.list_files()
     sel = st["selected"]
     h = ["<h2>鎖車音效 <small>點圓形按鈕試聽，再按「套用」</small></h2>"]
@@ -1351,7 +1351,7 @@ def chime_section(local):
     if not files:
         h.append("<div class='panel muted'>資料夾是空的</div>")
     h.append("</div>")
-    h.append("<p class='muted'>把 .wav 檔放進 NAS 的 <b>%s</b>（SMB 共用 video → TeslaLockChimes）即可。Tesla 需要 PCM 16-bit WAV、≤ 1 MB、≤ 約 5 秒；"
+    h.append("<p class='muted'>把 .wav 檔放進 Server 的 <b>%s</b>（SMB 共用 video → TeslaLockChimes）即可。Tesla 需要 PCM 16-bit WAV、≤ 1 MB、≤ 約 5 秒；"
              "mp3 / m4a / ogg / flac 可用「轉檔並套用」。車內設定：玩具箱 → Boombox → 鎖車音效 → USB。</p>" % esc(CH.CHIME_DIR))
     names = json.dumps([f["name"] for f in files], ensure_ascii=False).replace("</", "<\\/")
     h.append("<script>window.__CHIMES=%s;</script>" % names)
@@ -1386,7 +1386,7 @@ function applyChime(b){
   var name=b.getAttribute('data-apply'), conv=b.getAttribute('data-convert')==='1';
   var nice=$('.title',b.closest('.chime')); nice=nice?nice.textContent:name;
   var card=b.closest('.chime'), vs=$('.vsel',card), vtxt=vs?'（'+vlabel(vs.value)+'）':'';
-  if(!window.confirm('套用「'+nice+'」'+vtxt+'為鎖車音效？\nPi 會在下次連上 NAS 時下載並安裝。'))return;
+  if(!window.confirm('套用「'+nice+'」'+vtxt+'為鎖車音效？\nPi 會在下次連上 Server 時下載並安裝。'))return;
   var body={name:name,convert:conv}; var vb=vbody(card); for(var k in vb)body[k]=vb[k];
   b.disabled=true; say('套用中…');
   fetch('/api/chime/apply',{method:'POST',headers:{'Content-Type':'application/json','X-Chime-Apply':'1'},body:JSON.stringify(body)})
@@ -1406,7 +1406,7 @@ function refreshChime(){
     if(box&&!playingActive){
       if(!sel){box.innerHTML='<div class="muted">尚未套用任何音效</div>';}
       else{
-        var sync=st.state==='installed'?'<span class="chip ok">已安裝在 Pi（'+esc(fmtT(st.installed_at))+'）</span>':'<span class="chip warn">等待 Pi 下載</span> <span class="muted">teslausb 下次連上 NAS 時下載，存檔結束後安裝</span>';
+        var sync=st.state==='installed'?'<span class="chip ok">已安裝在 Pi（'+esc(fmtT(st.installed_at))+'）</span>':'<span class="chip warn">等待 Pi 下載</span> <span class="muted">teslausb 下次連上 Server 時下載，存檔結束後安裝</span>';
         var el=$('.chime[data-name="'+sel.name.replace(/"/g,'\\"')+'"] .title'); var nice=el?el.textContent:sel.name;
         box.innerHTML='<div class="applied" data-src="/chime/active.wav?v='+sel.applied_at+'"><button class="pbtn" type="button" aria-label="試聽目前套用的音效"><span class="ic-play">▶</span><span class="ic-stop">■</span></button><div class="meta"><div class="k">目前套用的鎖車音效</div><div class="name">已套用：'+esc(nice)+'（'+esc(sel.volume_label||'原音量')+'）'+(sel.converted?' <span class="chip">已轉檔</span>':'')+'</div><div class="muted">'+esc(sel.name)+' · '+(sel.channels===1?'單聲道':'立體聲')+' · '+(sel.duration||0).toFixed(1)+' 秒 · 套用於 '+esc(fmtT(sel.applied_at))+'</div><div style="margin-top:6px">'+sync+'</div><div class="bar-wrap" style="margin-top:8px"><div class="bar-fill"></div></div></div></div>';
       }
@@ -1619,7 +1619,7 @@ def page(data, days, n, local=False, ctrl=None):
             "<meta name='theme-color' content='#0b0f14'><title>TeslaUSB 監控</title><style>%s</style></head><body><main>"
             "<header class='top'><div><h1>🚗 TeslaUSB 監控</h1><div class='sub'><span class='pulse' id='pulse'></span><span id='stamp'>更新於 %s</span> · 即時推送（斷線自動重連，備援每 3–10 秒輪詢）</div></div><nav class='nav'><a class='on' href='/'>監控</a><a href='/cam'>🎥 行車紀錄</a></nav></header>"
             "%s<div id='live'>%s</div>%s%s"
-            "<footer>平均速度 = 上傳位元組 ÷ 實際傳資料的 rsync 連線時間（不含閒置與 0 位元組連線）；1 MB = 1048576 bytes。檔案數與資料量只算「完整傳完」的檔案（rsync 收完一個檔案才記錄，被中斷的那一個不算）；已在 NAS、只更新時間的檔案另外標示，不計入。完整度 = 傳輸前 Pi 預估要傳的資料（dry-run 清單）中已完整傳完的容量比例（只看容量，不看檔案數）。事件 = 一個 SentryClips 或 SavedClips 事件資料夾，事件內所有預計檔案都傳完才算完成。1 段 = 約一分鐘的影像，每個鏡頭各一個 mp4（同一資料夾內時間戳記 YYYY-MM-DD_HH-MM-SS 相同的檔案）；一個事件通常約有 10 段。不在事件資料夾內的片段（例如 RecentClips）另外以「＋N 段單獨片段」表示。event.json、thumb.png、event.mp4 只算檔案不算段。時間為台北時間。資料來源：%s。"
+            "<footer>平均速度 = 上傳位元組 ÷ 實際傳資料的 rsync 連線時間（不含閒置與 0 位元組連線）；1 MB = 1048576 bytes。檔案數與資料量只算「完整傳完」的檔案（rsync 收完一個檔案才記錄，被中斷的那一個不算）；已在 Server、只更新時間的檔案另外標示，不計入。完整度 = 傳輸前 Pi 預估要傳的資料（dry-run 清單）中已完整傳完的容量比例（只看容量，不看檔案數）。事件 = 一個 SentryClips 或 SavedClips 事件資料夾，事件內所有預計檔案都傳完才算完成。1 段 = 約一分鐘的影像，每個鏡頭各一個 mp4（同一資料夾內時間戳記 YYYY-MM-DD_HH-MM-SS 相同的檔案）；一個事件通常約有 10 段。不在事件資料夾內的片段（例如 RecentClips）另外以「＋N 段單獨片段」表示。event.json、thumb.png、event.mp4 只算檔案不算段。時間為台北時間。資料來源：%s。"
             "此頁唯讀，只有「套用為鎖車音效」會寫入選擇（含所選音量；調整後的音效存在監控程式自己的資料夾，不會改動音效資料夾）。</footer>"
             "</main><script>%s</script></body></html>") % (
                 CSS + MG.STORAGE_CSS + CONTROL_CSS, esc(time.strftime("%H:%M:%S")), control_section(ctrl), live_html(data, days, n, ctrl=ctrl), MG.storage_panel(CFG.state_dir()) if local else "", chime_section(local), esc(data["origin"]), JS + CONTROL_JS)
@@ -1644,6 +1644,15 @@ def to_json(data):
                     avg_speed_MBps=None if R.avg_speed(t[4], t[5]) is None else round(R.avg_speed(t[4], t[5]), 3)) for d, t in data["daily"].items()])
 
 
+_NAS_WORD_RE = re.compile(r"\bNAS\b")
+
+
+def server_wording(doc):
+    """User-facing pages say Server, not NAS / DS918+ (also for detail text recorded by the Pi daemon)."""
+    doc = doc.replace("DS918+", "Server")
+    return _NAS_WORD_RE.sub("Server", doc)
+
+
 class H(BaseHTTPRequestHandler):
     server_version = "teslausb-monitor"
     sys_version = ""
@@ -1655,6 +1664,8 @@ class H(BaseHTTPRequestHandler):
         sys.stderr.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), fmt % a)); sys.stderr.flush()
 
     def _send(self, code, body, ctype):
+        if "html" in (ctype or "") and isinstance(body, str):
+            body = server_wording(body)
         b = body.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(b)))
@@ -1730,7 +1741,7 @@ class H(BaseHTTPRequestHandler):
     def _manage_get(self, path):
         base = self.server.state_dir
         if not self._manage_ok():
-            self._send(404, "manage is only available on the NAS\n", "text/plain"); return
+            self._send(404, "manage is only available on the server\n", "text/plain"); return
         if path != "/api/storage":
             # delete / trash feature is ON HOLD (2026-12-16): its code stays in manage.py but is not reachable
             self._send(404, "not found\n", "text/plain"); return
@@ -1745,7 +1756,9 @@ class H(BaseHTTPRequestHandler):
             tb, tn = MG.trash_size()
             self._json(200, dict(batches=MG.trash_list(), bytes=tb, files=tn, dir=MG.TRASH))
         elif path == "/api/storage":
-            self._json(200, MG.storage(base))
+            st = dict(MG.storage(base))
+            st.pop("volume", None)   # host filesystem size is never exposed
+            self._json(200, st)
 
     def _manage_post(self, path):
         self.close_connection = True
@@ -2279,9 +2292,9 @@ def status_strip(data, ctrl):
     nas_x = (ds.get("current_ssid") or "") if live else ""
     cells = []
     for label, val, extra, href in (("Pi", pi, pi_x, "/diagnostics"), ("Tailscale", ts, ts_x, "/diagnostics"),
-                                    ("NAS", nas, nas_x, "/diagnostics")):
+                                    ("Server", nas, nas_x, "/diagnostics")):
         cells.append("<a class='dot %s' href='%s'><span class='k'>%s</span><span class='st'><i></i>%s</span>%s</a>" % (
-            _tri(val), href, label, _tri_txt(val, "已連線" if label == "NAS" else "線上", "未連線" if label == "NAS" else "離線"),
+            _tri(val), href, label, _tri_txt(val, "已連線" if label == "Server" else "線上", "未連線" if label == "Server" else "離線"),
             ("<span class='x'>%s</span>" % esc(extra)) if extra else ""))
     btn = ("<button type='button' class='pbtn2%s' id='pausebtn' data-paused='%d' onclick='ovTogglePause(this)'>"
            "<span class='gi'>%s</span><span>%s</span></button>" % (
@@ -2416,9 +2429,9 @@ function ovTogglePause(b){
 """
 
 HELP_OVERVIEW = (
-    "<h3>狀態</h3><p>Pi：Pi 上的 daemon 是否持續回報。Tailscale：由 Tailscale 自身狀態判斷 Pi 是否在線。NAS：Pi 最近一次是否成功連上 NAS。</p>"
+    "<h3>狀態</h3><p>Pi：Pi 上的 daemon 是否持續回報。Tailscale：由 Tailscale 自身狀態判斷 Pi 是否在線。Server：Pi 最近一次是否成功連上 Server。</p>"
     "<h3>暫停 / 恢復</h3><p>暫停後，Pi 下次連線也不會上傳，直到按「恢復」。立即中斷與重啟在「設定 → 上傳控制」。</p>"
-    "<h3>傳輸</h3><p>速度與進度由 NAS 直接量測並即時推送；斷線時自動重連，備援每 3–10 秒輪詢。</p>"
+    "<h3>傳輸</h3><p>速度與進度由 Server 直接量測並即時推送；斷線時自動重連，備援每 3–10 秒輪詢。</p>"
     "<h3>統計定義</h3><p>平均速度 = 上傳位元組 ÷ 實際傳資料的 rsync 連線時間；1 MB = 1048576 bytes。檔案數與資料量只算完整傳完的檔案。"
     "事件 = 一個 SentryClips 或 SavedClips 事件資料夾。時間為台北時間。資料來源：%s。</p>"
 )
@@ -2449,7 +2462,7 @@ def diagnostics_html(data, ctrl, level="basic"):
     ms = summ.get("milestones") or {}
     le = summ.get("last_error")
     failed = (le or {}).get("failed_step")
-    order = [("ssid_scan", "掃描 SSID"), ("ssid_connected", "連上 Wi-Fi"), ("tailscale_connected", "連上 Tailscale"), ("nas_connected", "連上 NAS")]
+    order = [("ssid_scan", "掃描 SSID"), ("ssid_connected", "連上 Wi-Fi"), ("tailscale_connected", "連上 Tailscale"), ("nas_connected", "連上 Server")]
     steps = []
     for key, label in order:
         m = ms.get(key) or {}
@@ -2526,14 +2539,14 @@ def diagnostics_html(data, ctrl, level="basic"):
     return "".join(h)
 
 
-HELP_DIAG = ("<h3>5 步驟</h3><ol><li>掃描 SSID（含訊號強度）</li><li>連上 Wi-Fi</li><li>連上 Tailscale</li><li>連上 NAS</li><li>錯誤：標示失敗的步驟</li></ol>"
+HELP_DIAG = ("<h3>5 步驟</h3><ol><li>掃描 SSID（含訊號強度）</li><li>連上 Wi-Fi</li><li>連上 Tailscale</li><li>連上 Server</li><li>錯誤：標示失敗的步驟</li></ol>"
              "<p><b>基本</b>只列出主要步驟；<b>進階</b>另外包含訊號更新、掃描明細、重試等完整明細。</p>"
              "<h3>連線階段（基本）</h3><p>每次 Pi 連線算一個階段。新階段從斷線、休眠或超過 5 分鐘沒有活動後的下一次連線開始。卡片顯示整體連線結果、時間、Wi-Fi 與傳輸摘要；點卡片看細節與事件時間軸。</p>"
-             "<p>結束原因：<b>連線中</b>目前仍連線；<b>同步完成</b>正常結束且有傳檔；<b>無檔案待傳</b>正常結束且沒有檔案；<b>Wi-Fi 斷線（車子移動）</b>Pi 仍開著但 Wi-Fi 斷了；<b>Tailscale 問題</b>／<b>NAS 問題</b>該階段失敗或中途斷線；<b>Pi 休眠／斷電</b>車子休眠或斷電；<b>傳輸中斷</b>上傳途中中斷且沒有更明確的原因。</p>"
+             "<p>結束原因：<b>連線中</b>目前仍連線；<b>同步完成</b>正常結束且有傳檔；<b>無檔案待傳</b>正常結束且沒有檔案；<b>Wi-Fi 斷線（車子移動）</b>Pi 仍開著但 Wi-Fi 斷了；<b>Tailscale 問題</b>／<b>Server 問題</b>該階段失敗或中途斷線；<b>Pi 休眠／斷電</b>車子休眠或斷電；<b>傳輸中斷</b>上傳途中中斷且沒有更明確的原因。</p>"
              "<h3>時間條</h3><p>連線階段卡片的橫條：<b>長度</b>代表連線時長（相對於清單中最長的階段），<b>顏色</b>代表傳輸速度：<b>綠</b>高速（≥ 2 MB/s）、<b>藍</b>中速（0.5～2 MB/s）、<b>橘</b>低速（＜ 0.5 MB/s）、<b>灰藍</b>無檔案待傳、<b>紅</b>某個連線階段失敗或傳輸中斷。</p>"
              "<p>Wi-Fi 訊號紀錄卡片的橫條：<b>長度</b>代表連上區間的時長（掃描紀錄為最短），<b>顏色</b>代表訊號強度：<b>綠</b>強（≥ -65 dBm）、<b>藍</b>中等（-66～-75 dBm）、<b>橘</b>弱（-76～-84 dBm）、<b>紅</b>很弱（≤ -85 dBm）或掃到但連不上、<b>灰藍</b>無訊號資料。</p>"
-             "<h3>連線結果</h3><p>每張連線階段卡片只顯示一個整體結果：<b>連線中</b>、<b>傳輸完成</b>、<b>無檔案待傳</b>；只有某個階段失敗且因此無法開始傳輸或中斷傳輸時，才顯示 <b>Wi-Fi 連線失敗</b>／<b>Tailscale 連線失敗</b>／<b>NAS 連線失敗</b>／<b>傳輸中斷</b>，點卡片可看失敗階段與原因。上方可切換 <b>今天</b>、<b>近 7 日</b>、<b>全部</b>，摘要數字會一起更新。</p>"
-             "<h3>Wi-Fi 訊號紀錄</h3><p>只列出三種：<b>連上區間</b>（連上某個 Wi-Fi 的起訖時間、時長與訊號）、<b>掃到設定 SSID</b>（掃到已設定的 Wi-Fi）、<b>掃到但連不上</b>（掃到已設定的 Wi-Fi 但沒有連上）。沒有掃到已設定 Wi-Fi 的掃描不列出。設定的 SSID 預設為 Pi 曾經連上的 SSID，也可用伺服器環境變數 CONFIGURED_SSIDS 指定。</p><p>連線階段與 Wi-Fi 紀錄預設只顯示最近 5 筆，其餘在「顯示更早的紀錄」展開。</p><p>Pi 每 15 秒檢查一次 Wi-Fi，SSID 或 NAS 連線狀態改變時記一筆，平常每 5 分鐘記一次；紀錄在 Pi 下次連上 NAS 時帶回。時間是 Pi 的時鐘。</p>")
+             "<h3>連線結果</h3><p>每張連線階段卡片只顯示一個整體結果：<b>連線中</b>、<b>傳輸完成</b>、<b>無檔案待傳</b>；只有某個階段失敗且因此無法開始傳輸或中斷傳輸時，才顯示 <b>Wi-Fi 連線失敗</b>／<b>Tailscale 連線失敗</b>／<b>Server 連線失敗</b>／<b>傳輸中斷</b>，點卡片可看失敗階段與原因。上方可切換 <b>今天</b>、<b>近 7 日</b>、<b>全部</b>，摘要數字會一起更新。</p>"
+             "<h3>Wi-Fi 訊號紀錄</h3><p>只列出三種：<b>連上區間</b>（連上某個 Wi-Fi 的起訖時間、時長與訊號）、<b>掃到設定 SSID</b>（掃到已設定的 Wi-Fi）、<b>掃到但連不上</b>（掃到已設定的 Wi-Fi 但沒有連上）。沒有掃到已設定 Wi-Fi 的掃描不列出。設定的 SSID 預設為 Pi 曾經連上的 SSID，也可用伺服器環境變數 CONFIGURED_SSIDS 指定。</p><p>連線階段與 Wi-Fi 紀錄預設只顯示最近 5 筆，其餘在「顯示更早的紀錄」展開。</p><p>Pi 每 15 秒檢查一次 Wi-Fi，SSID 或 Server 連線狀態改變時記一筆，平常每 5 分鐘記一次；紀錄在 Pi 下次連上 Server 時帶回。時間是 Pi 的時鐘。</p>")
 
 
 def diagnostics_page(data, ctrl, level="basic"):
@@ -2669,9 +2682,9 @@ def upload_control_html(ctrl):
 
 HELP_SETTINGS = ("<h3>上傳控制</h3><p>「暫停上傳」會讓 Pi 下次連線也不上傳，直到恢復。「立即中斷」停止目前的上傳；「立即重啟」解除暫停並要求 Pi 重新開始。</p>"
                  "<p>排除清單中的事件不會再被上傳；移除後下次連線會重新上傳。</p>"
-                 "<h3>鎖車音效</h3><p>點圓形按鈕試聽，再按「套用」。Pi 會在下次連上 NAS 時下載，存檔結束後安裝。</p>"
-                 "<p>把 .wav 檔放進 NAS 的 TeslaLockChimes 資料夾即可。Tesla 需要 PCM 16-bit WAV、≤ 1 MB、≤ 約 5 秒；mp3 / m4a / ogg / flac 可用「轉檔並套用」。車內設定：玩具箱 → Boombox → 鎖車音效 → USB。</p>"
-                 "<h3>儲存空間</h3><p>顯示 NAS 上 TeslaCam 各資料夾的佔用容量與剩餘空間。刪除／垃圾桶功能目前暫停開放。</p>")
+                 "<h3>鎖車音效</h3><p>點圓形按鈕試聽，再按「套用」。Pi 會在下次連上 Server 時下載，存檔結束後安裝。</p>"
+                 "<p>把 .wav 檔放進 Server 的 TeslaLockChimes 資料夾即可。Tesla 需要 PCM 16-bit WAV、≤ 1 MB、≤ 約 5 秒；mp3 / m4a / ogg / flac 可用「轉檔並套用」。車內設定：玩具箱 → Boombox → 鎖車音效 → USB。</p>"
+                 "<h3>儲存空間</h3><p>顯示 Server 上 TeslaCam 各資料夾的佔用容量與剩餘空間。刪除／垃圾桶功能目前暫停開放。</p>")
 
 
 def settings_page(local, ctrl):
@@ -2698,7 +2711,7 @@ def storage_page(path):
            "<title>儲存空間 · TeslaUSB</title><style>%s</style></head><body><main><header class='top'></header>%s%s"
            "</main></body></html>") % (CSS + MG.STORAGE_CSS + PAGE_CSS, body, note)
     return UI.decorate(doc, "clips" if path == "/manage" else "settings", "儲存空間",
-                       "<p>顯示 NAS 上 TeslaCam 各資料夾的佔用容量與剩餘空間。</p>")
+                       "<p>顯示 Server 上 TeslaCam 各資料夾的佔用容量與剩餘空間。</p>")
 
 
 
@@ -2746,7 +2759,7 @@ def categorize_conn(ev):
     if fs == "tailscale_connected":
         return "Tailscale 斷線", "bad"
     if fs == "nas_connected":
-        return "NAS 無法連線", "bad"
+        return "Server 無法連線", "bad"
     return "其他錯誤", "bad"
 
 
@@ -2768,7 +2781,7 @@ def _session_disconnects(data):
             cat, kind = "無檔案待傳", "off"
         else:
             cat, kind = "同步完成", "ok"
-        det = ["來源：NAS 記錄的傳輸階段結束", "狀態：%s" % st, "連線時間：%s" % hd_zh(s.get("dur") or 0),
+        det = ["來源：Server 記錄的傳輸階段結束", "狀態：%s" % st, "連線時間：%s" % hd_zh(s.get("dur") or 0),
                "傳輸：%d 檔 · %s" % (files, R.hb(s.get("bytes") or 0))]
         if s.get("speed") is not None:
             det.append("平均速度：%s" % speed_txt(s["speed"]))
@@ -2906,7 +2919,7 @@ def session_cards_html(sessions):
         if w.get("rssi_dbm") is not None and w["status"] == "ok":
             wname += " (%d dBm)" % int(w["rssi_dbm"])
         pipe = "<span class='ar'>→</span>".join([_stage(w["status"], wname), _stage(s["tailscale"]["status"], "Tailscale"),
-                                                 _stage(s["nas"]["status"], "NAS")])
+                                                 _stage(s["nas"]["status"], "Server")])
         tl = []
         for e in s.get("events") or []:
             step = e.get("step") or ""
@@ -3350,11 +3363,11 @@ def overview_html(data, days, n, ctrl=None):
                "<span class='gi'>%s</span><span>%s</span></button>" % (
                    " paused" if paused else "", 1 if paused else 0, "▶" if paused else "❚❚", "恢復" if paused else "暫停"))
     links = []
-    for label, val in (("Pi", pi), ("Tailscale", ts), ("NAS", nas)):
+    for label, val in (("Pi", pi), ("Tailscale", ts), ("Server", nas)):
         links.append("<a class='lk %s' href='/diagnostics'><i></i><span class='lk-t'>%s</span><span class='lk-s'>%s</span></a>" % (
-            _tri(val), label, _tri_txt(val, "已連線" if label == "NAS" else "線上", "未連線" if label == "NAS" else "離線")))
+            _tri(val), label, _tri_txt(val, "已連線" if label == "Server" else "線上", "未連線" if label == "Server" else "離線")))
     # KPI 1: quota
-    k1v, k1l = "—", "NAS 配額使用率"
+    k1v, k1l = "—", "儲存配額使用率"
     try:
         stg = MG.storage(CFG.state_dir())
         q = stg.get("quota")
@@ -3393,7 +3406,7 @@ def overview_html(data, days, n, ctrl=None):
     else:
         k3v, k3l = "離線", "Wi-Fi / 連線狀態"
     h.append(
-        "<div class='hero'><div class='hero-top'><div><div class='hero-name'>TeslaUSB</div><div class='hero-sub'>Pi Zero 2 W · DS918+</div></div>"
+        "<div class='hero'><div class='hero-top'><div><div class='hero-name'>TeslaUSB</div><div class='hero-sub'>Pi Zero 2 W · Server</div></div>"
         "<div class='chips'>%s</div></div>"
         "<div class='hero-mid'><div class='hero-state'>%s<span class='hero-dur'>%s</span></div><div class='hero-acts'>%s</div></div>"
         "<div class='links3'>%s</div><hr>"
@@ -3504,7 +3517,7 @@ def _diag_state_html(data, ctrl):
     ms = summ.get("milestones") or {}
     le = summ.get("last_error")
     failed = (le or {}).get("failed_step")
-    order = [("ssid_scan", "掃描 SSID"), ("ssid_connected", "連上 Wi-Fi"), ("tailscale_connected", "連上 Tailscale"), ("nas_connected", "連上 NAS")]
+    order = [("ssid_scan", "掃描 SSID"), ("ssid_connected", "連上 Wi-Fi"), ("tailscale_connected", "連上 Tailscale"), ("nas_connected", "連上 Server")]
     steps = []
     for key, label in order:
         m = ms.get(key) or {}

@@ -123,7 +123,7 @@ class PwaDashboardTest(unittest.TestCase):
             {"id": "p-3", "seq": 3, "ts_epoch": now - 10, "tier": "basic", "step": "error", "failed_step": "nas_connected", "ssid": "Home", "error": "NAS timeout"},
         ])
         basic = self.req("GET", "/diagnostics")[2].decode()
-        self.assertIn("上次斷線步驟：連上 NAS", basic)
+        self.assertIn("上次斷線步驟：連上 Server", basic)
         self.assertIn("class='scard", basic)
         self.assertIn("Home", basic)
         self.assertNotIn("ADV_MARK_PWA", basic)
@@ -165,7 +165,7 @@ class PwaDashboardTest(unittest.TestCase):
     def _pills(self, html):
         import re
         out = {}
-        for label, txt in re.findall(r"<span class='lk-t'>(Pi|Tailscale|NAS)</span><span class='lk-s'>([^<]*)</span>", html):
+        for label, txt in re.findall(r"<span class='lk-t'>(Pi|Tailscale|Server)</span><span class='lk-s'>([^<]*)</span>", html):
             out[label] = txt
         return out
 
@@ -189,7 +189,7 @@ class PwaDashboardTest(unittest.TestCase):
         self.assertTrue(c.get_daemon_status()["tailscale_online"])
         for path in ("/", "/fragment/overview"):
             html = self.req("GET", path)[2].decode()
-            self.assertEqual(self._pills(html), {"Pi": "離線", "Tailscale": "離線", "NAS": "未連線"}, path)
+            self.assertEqual(self._pills(html), {"Pi": "離線", "Tailscale": "離線", "Server": "未連線"}, path)
             strip = html.split("<div class='hero'>", 1)[1].split("<div id='livepanel'>", 1)[0]
             self.assertNotIn("OldWifi", strip, path)
             self.assertNotIn("teslausb-test", strip, path)
@@ -201,12 +201,12 @@ class PwaDashboardTest(unittest.TestCase):
         c.update_heartbeat({"daemon_version": "t", "current_ssid": "LiveWifi", "tailscale_online": True})
         self.assertTrue(c.get_daemon_status()["connected"])
         html = self.req("GET", "/")[2].decode()
-        self.assertEqual(self._pills(html), {"Pi": "線上", "Tailscale": "線上", "NAS": "已連線"})
+        self.assertEqual(self._pills(html), {"Pi": "線上", "Tailscale": "線上", "Server": "已連線"})
         self.assertIn("LiveWifi", html)
         # connected daemon reporting Tailscale offline -> Tailscale pill offline, Pi/NAS still live
         c.update_heartbeat({"tailscale_online": False})
         html = self.req("GET", "/")[2].decode()
-        self.assertEqual(self._pills(html), {"Pi": "線上", "Tailscale": "離線", "NAS": "已連線"})
+        self.assertEqual(self._pills(html), {"Pi": "線上", "Tailscale": "離線", "Server": "已連線"})
 
     def test_archive_quota(self):
         import manage as MG
@@ -225,9 +225,7 @@ class PwaDashboardTest(unittest.TestCase):
             self.assertEqual(q["used"], st["teslacam"]["bytes"] + st["trash"]["bytes"])
             self.assertGreaterEqual(q["used"], 5 * 1024 * 1024)
             self.assertAlmostEqual(q["pct"], round(100.0 * q["used"] / (500 * 1024 ** 3), 2))
-            self.assertIn("volume", st)
-            if st["volume"]:
-                self.assertNotAlmostEqual(q["pct"], round(100.0 * st["volume"]["used"] / st["volume"]["total"], 2), places=1)
+            self.assertNotIn("volume", st)   # host disk size is never exposed
             for path in ("/cam", "/settings", "/manage/storage"):
                 html = self.req("GET", path)[2].decode()
                 self.assertIn("已用", html, path)
@@ -235,7 +233,7 @@ class PwaDashboardTest(unittest.TestCase):
             os.environ.pop("ARCHIVE_QUOTA_GB", None)
             st = json.loads(self.req("GET", "/api/storage")[2])
             self.assertIsNone(st["quota"])
-            self.assertNotIn("封存配額", self.req("GET", "/settings")[2].decode())
+            self.assertNotIn("儲存配額", self.req("GET", "/settings")[2].decode())
             os.environ["ARCHIVE_QUOTA_GB"] = "abc"
             self.assertIsNone(json.loads(self.req("GET", "/api/storage")[2])["quota"])
         finally:
@@ -274,7 +272,7 @@ class PwaDashboardTest(unittest.TestCase):
         self.assertNotIn("urlopen", joined)
         self.assertIn("RAW_TS_DETAIL", log)
         self.assertIn("<details class='lrow", log)
-        self.assertIn("⑤ 錯誤 · 連上 NAS", log)   # original classification kept in details
+        self.assertIn("⑤ 錯誤 · 連上 Server", log)   # original classification kept in details
 
     def test_session_disconnect_categories(self):
         data = {"sessions": [
