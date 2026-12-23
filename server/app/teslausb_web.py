@@ -3083,6 +3083,17 @@ def _full_range(s):
     return txt + " – " + (time.strftime("%H:%M", b) if (a.tm_year, a.tm_yday) == (b.tm_year, b.tm_yday) else time.strftime("%m/%d %H:%M", b))
 
 
+def session_status(s):
+    """Single overall status shared by the diagnostics session cards and the overview.
+
+    Returns (title, kind, outcome): the same label/colour the 連線階段紀錄 card shows.
+    """
+    outcome = s.get("outcome") or ("live" if s.get("ongoing") else "ended")
+    title = s.get("status_title") or s.get("end_reason") or "已結束"
+    kind = s.get("status_kind") or s.get("end_reason_kind") or "off"
+    return title, kind, outcome
+
+
 def session_cards_html(sessions):
     if not sessions:
         return "<div class='panel muted' style='padding:16px'>尚無連線階段</div>"
@@ -3090,12 +3101,10 @@ def session_cards_html(sessions):
     max_dur = max([int(x.get("duration_sec") or 0) for x in sessions] or [0])
     for s in sessions:
         w = s["wifi"]
-        outcome = s.get("outcome") or ("live" if s.get("ongoing") else "ended")
-        kind = s.get("status_kind") or s.get("end_reason_kind") or "off"
+        title, kind, outcome = session_status(s)
         tone, ic = _KIND_ICON.get(kind, ("grey", "clock"))
         if outcome == "live":
             tone, ic = "green", "pulse"
-        title = s.get("status_title") or s.get("end_reason") or "已結束"
         failed = outcome == "failed"
         ssid = w.get("ssid") or ""
         rssi = w.get("rssi_dbm")
@@ -3428,9 +3437,9 @@ def overview_html(data, days, n, ctrl=None):
     # recent activity (mini cards of connection sessions)
     minis = []
     for s in sessions[:8]:
-        kind = s.get("end_reason_kind") or "off"
-        minis.append("<a class='mini' href='/diagnostics'><div class='mt'>%s</div><div class='mv'>%s</div><div class='ms %s'>%s</div></a>" % (
-            esc(_full_range(s)), esc((s.get("transfer") or {}).get("summary") or "—"), esc(kind), esc(s.get("end_reason") or "")))
+        title, kind, outcome = session_status(s)
+        minis.append("<a class='mini' href='/diagnostics' data-outcome='%s'><div class='mt'>%s</div><div class='mv'>%s</div><div class='ms %s'>%s</div></a>" % (
+            esc(outcome), esc(_full_range(s)), esc((s.get("transfer") or {}).get("summary") or "—"), esc(kind), esc(title)))
     if not minis:
         for s in reversed(data["sessions"][-8:]):
             minis.append("<a class='mini' href='/diagnostics'><div class='mt'>%s</div><div class='mv'>%s</div><div class='ms'>%d 檔</div></a>" % (
@@ -3450,7 +3459,9 @@ def overview_html(data, days, n, ctrl=None):
     if cc and cc.get("week"):
         lib = "近 7 日 %d 個事件 · 共 %d" % (cc["week"], cc["total"])
     if lastsess:
-        ls = "%s · %s" % (lastsess.get("end_reason") or "", (lastsess.get("transfer") or {}).get("summary") or "")
+        lt = session_status(lastsess)[0]
+        lsum = (lastsess.get("transfer") or {}).get("summary") or ""
+        ls = lt if (not lsum or lsum == lt) else "%s · %s" % (lt, lsum)
     else:
         ls = "尚無同步紀錄"
     def short(href, tone, icon, title, summ, attrs=""):
