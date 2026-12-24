@@ -221,6 +221,7 @@ def build_sessions(events, nas_sessions=None, marks=None, daemon_connected=None,
         out.append(_summarize(s, i, n, i + 1 < n and sessions[i + 1] or None, daemon_connected, now, gap,
                               daemon_status))
     _add_durations(sessions, out, daemon_connected, daemon_status, presence_gaps, now)
+    _add_stage_spans(sessions, out, now)
     out.reverse()
     return out[:limit] if limit else out
 
@@ -1135,3 +1136,189 @@ def _add_durations(sessions, results, daemon_connected, daemon_status, gaps, now
         if link_note:
             res["disconnect_note"] = link_note
     return results
+
+
+# ---------------------------------------------------------------------------------------------
+# Wi-Fi drop with nothing to transfer is a normal end; per-stage connection spans for the timeline.
+# ---------------------------------------------------------------------------------------------
+
+WIFI_IDLE_TITLE = "無檔案待傳"
+
+
+def _wifi_drop_idle(s, res):
+    """True when a connected session ended by a Wi-Fi drop without any transfer being interrupted.
+
+    The Wi-Fi link coming up and later dropping (car moved away) is not a connection failure when
+    no transfer was started or interrupted. Genuine failures stay failures: Wi-Fi never connected,
+    rsync failures, or a transfer that was running / interrupted.
+    """
+    if res.get("ongoing") or res.get("outcome") != "failed":
+        return False
+    if res.get("failed_stage") not in ("wifi", "tailscale", "nas"):
+        return False
+    tr = res.get("transfer") or {}
+    if int(tr.get("files") or 0) > 0 or int(tr.get("bytes") or 0) > 0:
+        return False
+    if res.get("transfer_span_state") not in (None, "none"):
+        return False
+    evs = s["events"]
+    if s["nas"] or any((e.get("step") or "").startswith("rsync_") for e in evs):
+        return False
+    if any(lb in ("push-start", "push-finish") for _, lb in s.get("smarks") or []):
+        return False
+    wd, _ = _final_wifi_down(s)
+    if wd is None and res.get("disconnect_reason_code") != "wifi":
+        return False
+    connected = any((e.get("step") or "") in CONNECT_STEPS for e in evs)
+    if not connected:
+        for e in evs:
+            st = e.get("step") or ""
+            txt = (str(e.get("error") or "") + " " + str(e.get("detail") or "")).lower()
+            if st == "wifi_disconnected" or (st == "error" and e.get("failed_step") == "ssid_connected"
+                                             and "disconnect" in txt):
+                connected = True
+                break
+    return connected
+
+
+def _stage_up_down(e, stage):
+    """('up'|'down'|None) for Tailscale / Server link from one raw event."""
+    st = e.get("step") or ""
+    fs = e.get("failed_step") or ""
+    if stage == "tailscale":
+        if st in ("tailscale_connected", "nas_connected"):
+            return "up"
+        if st == "tailscale_disconnected" or (st == "error" and fs == "tailscale_connected"):
+            return "down"
+    else:
+        if st == "nas_connected":
+            return "up"
+        if st == "nas_disconnected" or (st == "error" and fs == "nas_connected"):
+            return "down"
+        if st == "tailscale_disconnected" or (st == "error" and fs == "tailscale_connected"):
+            return "down"
+    if _is_wifi_down(e) or st in ("pi_sleep", "power_off"):
+        return "down"
+    return None
+
+
+LINK_GAP_MERGE = 90      # heartbeat flaps shorter than this are drawn as one continuous connection
+SERVER_EVIDENCE_MARKS = ("connect", "push-start", "push-finish", "reachable")
+
+
+def _link_segments(s, res, stage, axis0, axis1):
+    """Connected intervals [(start, end)] of Tailscale / Server within the session."""
+    evs = sorted(s["events"], key=_ev_t)
+    trans = [(_ev_t(e), _stage_up_down(e, stage)) for e in evs]
+    trans = [(t, k) for t, k in trans if k]
+    evidence = [t for t, k in trans if k == "up"]
+    if stage == "server":
+        for ns in s["nas"]:
+            for c in ns.get("conns") or []:
+                k = str(c.get("kind") or "")
+                if k.startswith("mark:") and k[5:] in SERVER_EVIDENCE_MARKS and _f(c.get("start")) is not None:
+                    evidence.append(_f(c["start"]))
+                elif k in ("rsync", "rsync-plan") and _f(c.get("start")) is not None:
+                    evidence.append(_f(c["start"]))
+        for mt, lb in s.get("smarks") or []:
+            if lb in SERVER_EVIDENCE_MARKS:
+                evidence.append(mt)
+        # an rsync transfer proves the Server link while it ran
+        if res.get("transfer_start_ts"):
+            evidence.append(res["transfer_start_ts"])
+    evidence = sorted(t for t in evidence if axis0 - 5 <= t <= axis1 + 5)
+    status = (res.get("tailscale") if stage == "tailscale" else res.get("nas") or {}).get("status")
+    stage_disc = "tailscale_disconnected" if stage == "tailscale" else "nas_disconnected"
+    downs = [t for t, k in trans if k == "down"]
+    implied = status == "ok" or any((e.get("step") or "") == stage_disc for e in evs) or (stage == "tailscale" and any(
+        "tailscale still connected" in str(e.get("detail") or "").lower() for e in evs))
+    if not evidence and not downs:
+        return [(axis0, axis1)] if implied else []
+    if not evidence and not implied:
+        return []
+    # walk: explicit up/down transitions plus Server evidence points (which imply the link was up)
+    points = sorted([(t, k) for t, k in trans] + [(t, "up") for t in evidence], key=lambda x: (x[0], 0 if x[1] == "down" else 1))
+    first_down = min(downs) if downs else None
+    first_up = min(evidence) if evidence else None
+    segs = []
+    if first_down is not None and (first_up is None or first_down < first_up - 0.5) and implied:
+        # link was up before its first recorded drop (connected earlier, milestone not logged here)
+        state, start = True, axis0
+    else:
+        state, start = False, None
+    for t, k in points:
+        if t < axis0 - 1:
+            if k == "up":
+                state, start = True, axis0
+            continue
+        t = min(t, axis1)
+        if k == "up":
+            if not state:
+                state, start = True, t
+        elif state:
+            state = False
+            segs.append((start, max(start, t)))
+    if state:
+        segs.append((start, max(start, axis1)))
+    merged = []
+    for a, b in segs:
+        a, b = max(axis0, a), min(axis1, b)
+        if b - a < 1 and merged:
+            continue
+        if merged and a - merged[-1][1] <= LINK_GAP_MERGE:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        elif b - a >= 1 or not merged:
+            merged.append((a, b))
+    return merged
+
+
+def _add_stage_spans(sessions, results, now):
+    """Attach timeline axis and per-stage spans (Wi-Fi / Tailscale / Server / rsync) to each result."""
+    for s, res in zip(sessions, results):
+        _fill_stage_spans(s, res, now)
+        if _wifi_drop_idle(s, res):
+            res.update({"outcome": "success", "status_title": WIFI_IDLE_TITLE, "status_kind": "ok",
+                        "failed_stage": None, "failed_stage_label": None, "failure_reason": None,
+                        "wifi_drop_idle": True})
+            for k in ("wifi", "tailscale", "nas"):
+                if isinstance(res.get(k), dict) and res[k].get("status") == "fail":
+                    res[k]["status"] = "ok" if k == "wifi" else "none"
+            if (res.get("transfer") or {}).get("summary") in ("未開始", "未傳輸"):
+                res["transfer"]["summary"] = "無檔案待傳"
+
+
+def _fill_stage_spans(s, res, now):
+        ongoing = bool(res.get("ongoing"))
+        w0 = res.get("wifi_start_ts") or res["start_ts"]
+        axis0 = min(res["start_ts"], w0)
+        ends = [res.get("end_ts") or res.get("last_ts") or axis0, res.get("wifi_end_ts") or 0,
+                res.get("transfer_end_ts") or 0]
+        if res.get("wifi_ongoing") or ongoing:
+            ends.append(now)
+        axis1 = max(ends)
+        if axis1 <= axis0:
+            axis1 = axis0 + 1
+        wifi_up = (res.get("wifi") or {}).get("status") == "ok" or bool((res.get("wifi") or {}).get("ssid")) \
+            or any((e.get("step") or "") in CONNECT_STEPS for e in s["events"])
+        w_end = now if res.get("wifi_ongoing") else (res.get("wifi_end_ts") or axis1)
+        spans = {"wifi": {"segments": [[w0, max(w0, min(axis1, w_end))]] if wifi_up else [],
+                          "ongoing": bool(res.get("wifi_ongoing")),
+                          "state": "ok" if wifi_up else ("fail" if (res.get("wifi") or {}).get("status") == "fail" else "none")}}
+        link_end = now if res.get("wifi_ongoing") else min(axis1, w_end)
+        for stage in ("tailscale", "server"):
+            segs = _link_segments(s, res, stage, axis0, link_end)
+            stt = (res.get("tailscale") if stage == "tailscale" else res.get("nas") or {}).get("status")
+            spans[stage] = {"segments": [[a, b] for a, b in segs],
+                            "ongoing": bool(res.get("wifi_ongoing")) and bool(segs) and segs[-1][1] >= link_end - 1,
+                            "state": "ok" if segs else ("fail" if stt == "fail" else "none")}
+        t0 = res.get("transfer_start_ts")
+        tst = res.get("transfer_span_state")
+        if t0 and tst != "none" and not (int((res.get("transfer") or {}).get("files") or 0) == 0 and tst == "done"):
+            t1 = now if res.get("transfer_ongoing") else (res.get("transfer_end_ts") or t0)
+            spans["rsync"] = {"segments": [[t0, max(t0, t1)]], "ongoing": bool(res.get("transfer_ongoing")),
+                              "state": tst}
+        else:
+            spans["rsync"] = {"segments": [], "ongoing": False, "state": "none"}
+        res["timeline_start_ts"] = axis0
+        res["timeline_end_ts"] = axis1
+        res["stage_spans"] = spans

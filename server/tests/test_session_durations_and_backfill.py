@@ -86,7 +86,7 @@ class SessionDurationsTest(unittest.TestCase):
         self.assertEqual(s["transfer_duration_sec"], 20 * M)
         self.assertEqual(s["disconnect_reason"], "傳輸中斷後離線（待重連確認，預期可能已斷電）")
         self.assertEqual(s["disconnect_source"], "server")
-        self.assertIn("Server 端推估", WEB.disconnect_txt(s))
+        self.assertIn("disc-est", WEB.disconnect_html(s))
 
     # Case 3
     def test_case3_reconnect_after_power_cut_backfills_power_loss(self):
@@ -137,7 +137,7 @@ class SessionDurationsTest(unittest.TestCase):
         self.assertTrue(prev.get("disconnect_backfilled"))
         self.assertAlmostEqual(new["start_ts"], t0 + 120 * M + 3, delta=1)
         self.assertNotEqual(new["disconnect_reason_code"], "wifi")
-        self.assertIn("Pi 紀錄確認", WEB.disconnect_txt(prev))
+        self.assertIn("disc-ok", WEB.disconnect_html(prev))
 
     def test_case4_wifi_down_at_head_of_reconnect_session(self):
         t0 = self.t0

@@ -536,6 +536,27 @@ body.help-open,body.dv-open{overflow:hidden}
 .info-row+.info-row{border-top:1px solid var(--line)}
 .info-row .il{font-size:15px;color:var(--txt);flex:1;min-width:0}
 .info-row .iv{font-size:15px;font-weight:600;text-align:right;max-width:60%;word-break:break-word}
+/* disconnect reason: confirmed = upright primary text, estimated = italic muted */
+.disc-ok{font-style:normal;font-weight:600;color:var(--txt)}
+.disc-est{font-style:italic;font-weight:400;color:var(--mut)}
+.info-row .iv .disc-ok,.info-row .iv .disc-est{white-space:nowrap}
+.disc-legend{font-size:11px;color:var(--mut);padding:6px 14px 8px;border-top:1px solid var(--line)}
+/* connection stage timeline in 連線詳情 */
+.stg-card{background:var(--panel);border-radius:20px;box-shadow:var(--card-sh);padding:12px 14px 10px;overflow:hidden}
+.stg-row{display:grid;grid-template-columns:64px minmax(0,1fr);column-gap:10px;row-gap:2px;align-items:center;padding:6px 0}
+.stg-row+.stg-row{border-top:1px solid var(--line)}
+.stg-name{font-size:13px;font-weight:600;color:var(--txt);white-space:nowrap}
+.stg-track{position:relative;height:10px;border-radius:99px;background:rgba(120,120,128,.16);overflow:hidden}
+.stg-track i{position:absolute;top:0;bottom:0;border-radius:99px;min-width:3px}
+.stg-track i.st-wifi{background:#007AFF}
+.stg-track i.st-tailscale{background:#5856D6}
+.stg-track i.st-server{background:#30B0C7}
+.stg-track i.st-rsync{background:#34C759}
+.stg-track i.bad{background:#FF9500}
+.stg-meta{grid-column:2;font-size:12px;color:var(--mut);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.stg-row.empty .stg-meta{font-style:italic}
+.stg-axis{padding:0 0 4px;border-top:0!important}
+.stg-ticks{display:flex;justify-content:space-between;font-size:11px;color:var(--mut);font-variant-numeric:tabular-nums}
 .info-row .iv.ok{color:#248A3D}.info-row .iv.bad{color:#D70015}.info-row .iv.warn{color:#C93400}.info-row .iv.off{color:var(--mut)}
 .stat-card{background:var(--panel);border-radius:20px;box-shadow:var(--card-sh);padding:12px}
 .stat-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
