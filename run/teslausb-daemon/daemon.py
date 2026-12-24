@@ -23,6 +23,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 DAEMON_VERSION = "1.0.0"
 VALID_CATEGORIES = ("SavedClips", "SentryClips")
@@ -281,6 +282,577 @@ class _FileLock(object):
         return False
 
 
+# ---------------------------------------------------------------------------
+# Wi-Fi AP management (Dashboard settings -> NetworkManager keyfiles / wpa_supplicant)
+# ---------------------------------------------------------------------------
+WIFI_AP_MAX = 4
+NM_CONN_DIR = "/etc/NetworkManager/system-connections"
+WPA_CONF_PATH = "/etc/wpa_supplicant/wpa_supplicant.conf"
+_WIFI_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+class WifiApApplyError(Exception):
+    pass
+
+
+def _wifi_lock_msg(ssid):
+    return "前一個連線的 AP（%s）已鎖定保護，不可修改或刪除，避免改錯無法再連線" % ssid
+
+
+def _nm_unescape(v):
+    out = []
+    i = 0
+    while i < len(v):
+        c = v[i]
+        if c == "\\" and i + 1 < len(v):
+            n = v[i + 1]
+            out.append({"s": " ", "n": "\n", "t": "\t", "r": "\r"}.get(n, n))
+            i += 2
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _nm_escape(v):
+    v = v.replace("\\", "\\\\")
+    if v.startswith(" ") or v.endswith(" "):
+        v = ("\\ " if v.startswith(" ") else "") + v[1:-1] + ("\\ " if v.endswith(" ") else "")
+    return v
+
+
+def _nm_decode_ssid(v):
+    v = v.strip()
+    if re.fullmatch(r"(\d{1,3};)+", v):
+        try:
+            return bytes(int(x) for x in v.split(";") if x != "").decode("utf-8", "replace")
+        except ValueError:
+            return v
+    return _nm_unescape(v)
+
+
+def _nm_encode_ssid(ssid):
+    b = ssid.encode("utf-8")
+    if ssid != ssid.strip() or ";" in ssid or any(c < 0x20 for c in b):
+        return "".join("%d;" % c for c in b)
+    return _nm_escape(ssid)
+
+
+def _parse_ini_sections(text):
+    """Return list of [name, [(key, value, rawline)]] preserving order; keeps preamble as section ''."""
+    sections = [["", []]]
+    for line in text.splitlines():
+        s = line.strip()
+        m = re.match(r"^\[(.+)\]$", s)
+        if m:
+            sections.append([m.group(1).strip(), []])
+            continue
+        if s and not s.startswith("#") and "=" in s:
+            k, v = s.split("=", 1)
+            sections[-1][1].append([k.strip(), v, line])
+        else:
+            sections[-1][1].append([None, None, line])
+    return sections
+
+
+def _ini_get(sections, sec, key):
+    for name, items in sections:
+        if name == sec:
+            for k, v, _ in items:
+                if k == key:
+                    return v
+    return None
+
+
+def _serialize_sections(sections):
+    lines = []
+    for name, items in sections:
+        if name:
+            if lines and lines[-1].strip():
+                lines.append("")
+            lines.append("[%s]" % name)
+        for _, _, raw in items:
+            lines.append(raw)
+    return "\n".join(lines).rstrip("\n") + "\n"
+
+
+def _set_ini(sections, sec, key, value):
+    for s in sections:
+        if s[0] == sec:
+            for it in s[1]:
+                if it[0] == key:
+                    it[1] = value
+                    it[2] = "%s=%s" % (key, value)
+                    return
+            s[1].append([key, value, "%s=%s" % (key, value)])
+            return
+    sections.append([sec, [[key, value, "%s=%s" % (key, value)]]])
+
+
+def _del_ini_section(sections, sec):
+    sections[:] = [s for s in sections if s[0] != sec]
+
+
+def _del_ini_key(sections, sec, key):
+    for s in sections:
+        if s[0] == sec:
+            s[1][:] = [it for it in s[1] if it[0] != key]
+
+
+class WifiApManager(object):
+    """Reads / applies the Dashboard Wi-Fi AP list on the Pi. Never logs passwords."""
+
+    def __init__(self, state_dir, iface="wlan0", nm_dir=None, wpa_conf=None, runner=None, mounts_file="/proc/mounts",
+                 backend=None):
+        self.state_dir = state_dir
+        self.iface = iface or "wlan0"
+        self.nm_dir = nm_dir or os.environ.get("NM_CONN_DIR") or NM_CONN_DIR
+        self.wpa_conf = wpa_conf or os.environ.get("WPA_CONF_PATH") or WPA_CONF_PATH
+        self.runner = runner or run_cmd
+        self.mounts_file = mounts_file
+        self.backend_override = backend or os.environ.get("WIFI_BACKEND") or None
+        self.state_file = os.path.join(state_dir, "wifi_ap_state.json")
+        self.last_ssid_file = os.path.join(state_dir, "wifi_last_ssid.json")
+        self.backup_root = os.path.join(os.path.dirname(os.path.abspath(state_dir)), "wifi-ap-backups")
+
+    # ---- backend detection ----
+    def backend(self):
+        if self.backend_override in ("nm", "wpa"):
+            return self.backend_override
+        rc, out, _ = self.runner("systemctl is-active NetworkManager", timeout=5)
+        if rc == 0 and "active" in (out or "") and os.path.isdir(self.nm_dir):
+            return "nm"
+        if os.path.isdir(self.nm_dir) and any(f.endswith(".nmconnection") for f in os.listdir(self.nm_dir)):
+            return "nm"
+        if os.path.isfile(self.wpa_conf):
+            return "wpa"
+        return "nm" if os.path.isdir(self.nm_dir) else "wpa"
+
+    # ---- current SSID / last connected ----
+    def current_ssid(self):
+        try:
+            if True:  # runner reports failure when iw is missing
+                rc, out, _ = self.runner("iw dev %s link" % shlex.quote(self.iface), timeout=5)
+                if rc == 0 and out:
+                    m = re.search(r"^\s*SSID:\s*(.+)$", out, re.M)
+                    if m and m.group(1).strip():
+                        return m.group(1).strip()
+        except Exception:
+            pass
+        return None
+
+    def note_connected(self, ssid):
+        if ssid and ssid != "-":
+            cur = read_json(self.last_ssid_file, {})
+            if not isinstance(cur, dict) or cur.get("ssid") != ssid:
+                try:
+                    atomic_write_json(self.last_ssid_file, dict(ssid=ssid, at=int(time.time())))
+                except OSError:
+                    pass
+
+    def last_connected_ssid(self):
+        cur = self.current_ssid()
+        if cur:
+            self.note_connected(cur)
+            return cur
+        st = read_json(self.last_ssid_file, {})
+        if isinstance(st, dict) and isinstance(st.get("ssid"), str) and st["ssid"]:
+            return st["ssid"]
+        return None
+
+    # ---- read profiles ----
+    def read_profiles(self):
+        return self._read_nm() if self.backend() == "nm" else self._read_wpa()
+
+    def _read_nm(self):
+        out = []
+        if not os.path.isdir(self.nm_dir):
+            return out
+        for fn in sorted(os.listdir(self.nm_dir)):
+            path = os.path.join(self.nm_dir, fn)
+            if not os.path.isfile(path) or fn.startswith("."):
+                continue
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+            except OSError:
+                continue
+            secs = _parse_ini_sections(text)
+            if (_ini_get(secs, "connection", "type") or "").strip() not in ("wifi", "802-11-wireless"):
+                continue
+            mode = (_ini_get(secs, "wifi", "mode") or "infrastructure").strip()
+            if mode not in ("infrastructure", ""):
+                continue
+            raw_ssid = _ini_get(secs, "wifi", "ssid")
+            if raw_ssid is None:
+                continue
+            ssid = _nm_decode_ssid(raw_ssid)
+            km = (_ini_get(secs, "wifi-security", "key-mgmt") or "").strip()
+            sec = "open" if (km in ("", "none")) else "wpa"
+            psk = _ini_get(secs, "wifi-security", "psk")
+            flags = (_ini_get(secs, "wifi-security", "psk-flags") or "0").strip()
+            has_pw = sec == "wpa" and (bool(psk) or flags not in ("0", ""))
+            try:
+                prio = int((_ini_get(secs, "connection", "autoconnect-priority") or "0").strip())
+            except ValueError:
+                prio = 0
+            out.append(dict(ssid=ssid, security=sec, has_password=has_pw, priority=prio, path=path, text=text,
+                            _psk=psk))
+        return out
+
+    def _read_wpa(self):
+        out = []
+        if not os.path.isfile(self.wpa_conf):
+            return out
+        with open(self.wpa_conf, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        for i, m in enumerate(re.finditer(r"network\s*=\s*\{(.*?)\n\}", text, re.S)):
+            body = m.group(1)
+            sm = re.search(r"^\s*ssid\s*=\s*(.+)$", body, re.M)
+            if not sm:
+                continue
+            raw = sm.group(1).strip()
+            if raw.startswith('"') and raw.endswith('"'):
+                ssid = raw[1:-1]
+            elif re.fullmatch(r"[0-9a-fA-F]+", raw) and len(raw) % 2 == 0:
+                try:
+                    ssid = bytes.fromhex(raw).decode("utf-8", "replace")
+                except ValueError:
+                    ssid = raw
+            else:
+                ssid = raw
+            km = re.search(r"^\s*key_mgmt\s*=\s*(\S+)", body, re.M)
+            kmv = km.group(1) if km else ""
+            has_psk = re.search(r"^\s*(psk|wep_key0)\s*=", body, re.M) is not None
+            sec = "open" if (kmv == "NONE" and not has_psk) or (not kmv and not has_psk) else "wpa"
+            pm = re.search(r"^\s*priority\s*=\s*(-?\d+)", body, re.M)
+            out.append(dict(ssid=ssid, security=sec, has_password=bool(has_psk), priority=int(pm.group(1)) if pm else 0,
+                            span=(m.start(), m.end()), text=text, idx=i))
+        return out
+
+    def public_list(self):
+        return [dict(ssid=p["ssid"], security=p["security"], has_password=bool(p["has_password"]), priority=p["priority"])
+                for p in self.read_profiles()]
+
+    # ---- validation of desired list ----
+    @staticmethod
+    def _validate_desired(aps):
+        if not isinstance(aps, list):
+            raise WifiApApplyError("AP 清單格式錯誤")
+        if len(aps) > WIFI_AP_MAX:
+            raise WifiApApplyError("最多只能設定 %d 組 AP" % WIFI_AP_MAX)
+        seen = set()
+        out = []
+        for a in aps:
+            if not isinstance(a, dict):
+                raise WifiApApplyError("AP 項目格式錯誤")
+            ssid = a.get("ssid")
+            if not isinstance(ssid, str) or not ssid.strip() or _WIFI_CTRL_RE.search(ssid) or len(ssid.encode("utf-8")) > 32:
+                raise WifiApApplyError("SSID 不合法")
+            if ssid in seen:
+                raise WifiApApplyError("SSID 重複")
+            seen.add(ssid)
+            sec = a.get("security", "wpa")
+            if sec not in ("wpa", "open"):
+                raise WifiApApplyError("加密方式不合法")
+            pw = a.get("password")
+            if pw is not None and (not isinstance(pw, str) or _WIFI_CTRL_RE.search(pw)):
+                raise WifiApApplyError("密碼格式錯誤")
+            pr = a.get("priority", 0)
+            if isinstance(pr, bool) or not isinstance(pr, int):
+                pr = 0
+            src = a.get("source_ssid")
+            if src is not None and not isinstance(src, str):
+                src = None
+            out.append(dict(ssid=ssid, source_ssid=src, security=sec, priority=pr,
+                            password=pw if pw else None, keep_password=bool(a.get("keep_password"))))
+        return out
+
+    def plan(self, desired, locked):
+        """Compute changes. Raises WifiApApplyError if the locked AP would be modified/deleted."""
+        profiles = self.read_profiles()
+        by_ssid = {}
+        for p in profiles:
+            by_ssid.setdefault(p["ssid"], p)
+        matched = set()
+        writes = []   # (profile or None, desired)
+        for d in desired:
+            src = None
+            if d["source_ssid"] and d["source_ssid"] in by_ssid:
+                src = by_ssid[d["source_ssid"]]
+            elif d["ssid"] in by_ssid:
+                src = by_ssid[d["ssid"]]
+            if src is not None:
+                matched.add(id(src))
+            is_locked = locked and ((src is not None and src["ssid"] == locked) or d["ssid"] == locked)
+            if src is None:
+                if locked and d["ssid"] == locked:
+                    raise WifiApApplyError(_wifi_lock_msg(locked))
+                if d["security"] == "wpa" and not d["password"]:
+                    raise WifiApApplyError("新增的 WPA AP「%s」缺少密碼" % d["ssid"])
+                writes.append((None, d, True))
+                continue
+            changed = (src["ssid"] != d["ssid"] or src["security"] != d["security"] or int(src["priority"]) != int(d["priority"])
+                       or bool(d["password"]))
+            if is_locked and changed:
+                raise WifiApApplyError(_wifi_lock_msg(locked))
+            if d["security"] == "wpa" and not d["password"] and src["security"] != "wpa":
+                raise WifiApApplyError("AP「%s」改為 WPA 加密需輸入密碼" % d["ssid"])
+            if d["security"] == "wpa" and not d["password"] and not src["has_password"]:
+                raise WifiApApplyError("AP「%s」沒有已儲存的密碼，請輸入密碼" % d["ssid"])
+            writes.append((src, d, changed))
+        deletes = []
+        for p in profiles:
+            if id(p) in matched:
+                continue
+            if locked and p["ssid"] == locked:
+                raise WifiApApplyError(_wifi_lock_msg(locked))
+            deletes.append(p)
+        if locked and locked in by_ssid and not any(d["ssid"] == locked for d in desired):
+            raise WifiApApplyError(_wifi_lock_msg(locked))
+        return writes, deletes
+
+    # ---- read-only root handling ----
+    def _mount_entry(self, path):
+        best = None
+        try:
+            with open(self.mounts_file, "r", encoding="utf-8") as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) < 4:
+                        continue
+                    mp = parts[1].replace("\\040", " ")
+                    rp = os.path.abspath(path)
+                    if rp == mp or rp.startswith(mp.rstrip("/") + "/") or mp == "/":
+                        if best is None or len(mp) > len(best[0]):
+                            best = (mp, parts[3].split(","))
+        except OSError:
+            return None
+        return best
+
+    def _with_writable(self, path, fn):
+        ent = self._mount_entry(path)
+        need_rw = bool(ent and "ro" in ent[1])
+        mp = ent[0] if ent else "/"
+        try:
+            if need_rw:
+                rc, _, err = self.runner("mount -o remount,rw %s" % shlex.quote(mp), timeout=15)
+                if rc != 0:
+                    raise WifiApApplyError("無法將檔案系統切換為可寫入")
+            return fn()
+        finally:
+            if need_rw:
+                try:
+                    os.sync()
+                except AttributeError:
+                    pass
+                opts = "ro,noatime" if "noatime" in ent[1] else "ro"
+                self.runner("mount -o remount,%s %s" % (opts, shlex.quote(mp)), timeout=15)
+
+    # ---- apply ----
+    def _backup(self, paths):
+        try:
+            d = os.path.join(self.backup_root, time.strftime("%Y%m%d-%H%M%S"))
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            for p in paths:
+                if p and os.path.isfile(p):
+                    dst = os.path.join(d, os.path.basename(p))
+                    shutil.copy2(p, dst)
+                    os.chmod(dst, 0o600)
+        except OSError as e:
+            LOG.warning("Wi-Fi AP backup failed: %s", e)
+
+    def _nm_new_text(self, d):
+        uid = str(uuid.uuid4())
+        lines = ["[connection]", "id=%s" % _nm_escape(d["ssid"]), "uuid=%s" % uid, "type=wifi",
+                 "interface-name=%s" % self.iface, "autoconnect=true", "autoconnect-priority=%d" % d["priority"], "",
+                 "[wifi]", "mode=infrastructure", "ssid=%s" % _nm_encode_ssid(d["ssid"]), ""]
+        if d["security"] == "wpa":
+            lines += ["[wifi-security]", "key-mgmt=wpa-psk", "psk=%s" % _nm_escape(d["password"]), ""]
+        lines += ["[ipv4]", "method=auto", "", "[ipv6]", "method=auto", ""]
+        return "\n".join(lines)
+
+    def _nm_update_text(self, src, d):
+        secs = _parse_ini_sections(src["text"])
+        if src["ssid"] != d["ssid"]:
+            _set_ini(secs, "wifi", "ssid", _nm_encode_ssid(d["ssid"]))
+            cid = _ini_get(secs, "connection", "id")
+            if cid is not None and _nm_unescape(cid.strip()) == src["ssid"]:
+                _set_ini(secs, "connection", "id", _nm_escape(d["ssid"]))
+        if int(src["priority"]) != int(d["priority"]):
+            _set_ini(secs, "connection", "autoconnect-priority", str(int(d["priority"])))
+        if d["security"] == "open":
+            if src["security"] != "open":
+                _del_ini_section(secs, "wifi-security")
+        else:
+            if src["security"] == "open":
+                _set_ini(secs, "wifi-security", "key-mgmt", "wpa-psk")
+            if d["password"]:
+                _set_ini(secs, "wifi-security", "psk", _nm_escape(d["password"]))
+                _del_ini_key(secs, "wifi-security", "psk-flags")
+        return _serialize_sections(secs)
+
+    def _nm_free_path(self, ssid):
+        base = re.sub(r"[^A-Za-z0-9._-]+", "_", ssid).strip("._") or "wifi"
+        cand = os.path.join(self.nm_dir, base + ".nmconnection")
+        n = 1
+        while os.path.exists(cand):
+            n += 1
+            cand = os.path.join(self.nm_dir, "%s-%d.nmconnection" % (base, n))
+        return cand
+
+    @staticmethod
+    def _write_private(path, text):
+        parent = os.path.dirname(os.path.abspath(path))
+        fd, tmp = tempfile.mkstemp(prefix=".tmp-wifi-", dir=parent)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+            os.chmod(path, 0o600)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def _apply_nm(self, writes, deletes):
+        touched = [p["path"] for p, _, ch in writes if p is not None and ch] + [p["path"] for p in deletes]
+        self._backup(touched)
+
+        def do():
+            for p in deletes:
+                os.unlink(p["path"])
+            for src, d, ch in writes:
+                if not ch:
+                    continue
+                if src is None:
+                    self._write_private(self._nm_free_path(d["ssid"]), self._nm_new_text(d))
+                else:
+                    self._write_private(src["path"], self._nm_update_text(src, d))
+        self._with_writable(self.nm_dir, do)
+        self.runner("nmcli connection reload", timeout=15)
+
+    @staticmethod
+    def _wpa_quote(v):
+        return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+    def _wpa_block(self, d, old_body=None):
+        if old_body is None:
+            lines = ["network={", "  ssid=%s" % self._wpa_quote(d["ssid"])]
+            if d["security"] == "wpa":
+                lines += ["  psk=%s" % self._wpa_quote(d["password"]), "  key_mgmt=WPA-PSK"]
+            else:
+                lines += ["  key_mgmt=NONE"]
+            lines += ["  priority=%d" % d["priority"], "}"]
+            return "\n".join(lines)
+        body = old_body
+        body = re.sub(r"^(\s*)ssid\s*=.*$", lambda m: m.group(1) + "ssid=" + self._wpa_quote(d["ssid"]), body, count=1, flags=re.M)
+        if d["security"] == "open":
+            body = re.sub(r"^\s*(psk|key_mgmt)\s*=.*\n?", "", body, flags=re.M)
+            body = body.rstrip("\n") + "\n  key_mgmt=NONE\n"
+        else:
+            if d["password"]:
+                body = re.sub(r"^\s*(psk|key_mgmt)\s*=.*\n?", "", body, flags=re.M)
+                body = body.rstrip("\n") + "\n  psk=%s\n  key_mgmt=WPA-PSK\n" % self._wpa_quote(d["password"])
+            elif not re.search(r"^\s*key_mgmt\s*=", body, re.M):
+                body = body.rstrip("\n") + "\n  key_mgmt=WPA-PSK\n"
+        if re.search(r"^\s*priority\s*=", body, re.M):
+            body = re.sub(r"^(\s*)priority\s*=.*$", lambda m: m.group(1) + "priority=%d" % d["priority"], body, count=1, flags=re.M)
+        else:
+            body = body.rstrip("\n") + "\n  priority=%d\n" % d["priority"]
+        return "network={" + body.rstrip("\n") + "\n}"
+
+    def _apply_wpa(self, writes, deletes):
+        self._backup([self.wpa_conf])
+        with open(self.wpa_conf, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        edits = []  # (start, end, replacement)
+        for p in deletes:
+            edits.append((p["span"][0], p["span"][1], ""))
+        adds = []
+        for src, d, ch in writes:
+            if not ch:
+                continue
+            if src is None:
+                adds.append(self._wpa_block(d))
+            else:
+                s, e = src["span"]
+                inner = text[s:e]
+                body = inner[inner.index("{") + 1: inner.rindex("}")]
+                edits.append((s, e, self._wpa_block(d, body)))
+        for s, e, rep in sorted(edits, key=lambda x: -x[0]):
+            text = text[:s] + rep + text[e:]
+        if adds:
+            text = text.rstrip("\n") + "\n\n" + "\n\n".join(adds) + "\n"
+        text = re.sub(r"\n{3,}", "\n\n", text)
+        self._with_writable(self.wpa_conf, lambda: self._write_private(self.wpa_conf, text))
+        self.runner("wpa_cli -i %s reconfigure" % shlex.quote(self.iface), timeout=15)
+
+    def apply_desired(self, payload):
+        """Apply server desired list. Returns (status, revision, error)."""
+        rev = payload.get("revision") if isinstance(payload, dict) else None
+        st = read_json(self.state_file, {})
+        if not isinstance(st, dict):
+            st = {}
+        try:
+            if not isinstance(rev, int) or isinstance(rev, bool):
+                raise WifiApApplyError("revision 不合法")
+            desired = self._validate_desired(payload.get("aps"))
+            locked = self.last_connected_ssid()
+            srv_locked = payload.get("locked_ssid")
+            if not locked and isinstance(srv_locked, str) and srv_locked:
+                locked = srv_locked
+            writes, deletes = self.plan(desired, locked)
+            if any(ch for _, _, ch in writes) or deletes:
+                if self.backend() == "nm":
+                    self._apply_nm(writes, deletes)
+                else:
+                    self._apply_wpa(writes, deletes)
+                # verify
+                now = {p["ssid"]: p for p in self.read_profiles()}
+                for d in desired:
+                    if d["ssid"] not in now:
+                        raise WifiApApplyError("套用後找不到 AP「%s」" % d["ssid"])
+                LOG.info("Wi-Fi AP settings applied (revision %d, %d APs)", rev, len(desired))
+            st.update(revision=rev, status="synced", error=None, at=int(time.time()))
+            atomic_write_json(self.state_file, st)
+            return "synced", rev, None
+        except WifiApApplyError as e:
+            msg = str(e)
+        except Exception as e:
+            msg = "套用失敗：%s" % type(e).__name__
+        msg = redact_ips(msg)
+        LOG.warning("Wi-Fi AP settings not applied (revision %s): %s", rev, msg)
+        st.update(revision=rev if isinstance(rev, int) else st.get("revision"), status="error", error=msg[:200], at=int(time.time()))
+        try:
+            atomic_write_json(self.state_file, st)
+        except OSError:
+            pass
+        return "error", rev, msg[:200]
+
+    def report(self):
+        out = {}
+        try:
+            out["wifi_aps"] = self.public_list()
+        except Exception as e:
+            LOG.debug("wifi ap list failed: %s", e)
+        last = self.last_connected_ssid()
+        if last:
+            out["last_connected_ssid"] = last
+        st = read_json(self.state_file, {})
+        if isinstance(st, dict) and isinstance(st.get("revision"), int) and st.get("status") in ("synced", "error"):
+            out["wifi_aps_revision"] = st["revision"]
+            out["wifi_aps_status"] = st["status"]
+            if st.get("status") == "error" and st.get("error"):
+                out["wifi_aps_error"] = st["error"]
+        return out
+
+
 class DaemonController:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -328,6 +900,10 @@ class DaemonController:
             mutable_dir, "teslausb-sentry.conf")
         self.battery_state_file = cfg.get("battery_state_file") or os.environ.get("BATTERY_STATE_FILE") or os.path.join(
             mutable_dir, "teslausb-battery.state")
+        self.wifi_aps = WifiApManager(
+            self.state_dir, iface=self.cfg.get("wifi_iface", "wlan0"), nm_dir=cfg.get("nm_conn_dir"),
+            wpa_conf=cfg.get("wpa_conf_path"), backend=cfg.get("wifi_backend"),
+            mounts_file=cfg.get("mounts_file", "/proc/mounts"))
         self.session_file = cfg.get("session_file") or os.path.join(
             os.path.dirname(os.path.abspath(self.state_dir)), "teslausb-daemon-session.json")
         self._session_last_write = 0.0
@@ -686,6 +1262,12 @@ class DaemonController:
             )
         if "sentry_settings" in payload:
             self.apply_sentry_settings(payload.get("sentry_settings"))
+        wa = payload.get("wifi_ap_settings")
+        if isinstance(wa, dict):
+            try:
+                self.wifi_aps.apply_desired(wa)
+            except Exception as e:
+                LOG.warning("Wi-Fi AP sync failed: %s", type(e).__name__)
         excl = payload.get("excludes")
         if isinstance(excl, list):
             keys = []
@@ -1902,6 +2484,13 @@ class DaemonController:
             body["synced_sentry_on_transfer"] = s_on
             body["synced_sentry_min_battery_pct"] = s_pct
         body.update(self.battery_report())
+        try:
+            cur_ssid = body.get("current_ssid")
+            if cur_ssid:
+                self.wifi_aps.note_connected(cur_ssid)
+            body.update(self.wifi_aps.report())
+        except Exception as e:
+            LOG.debug("wifi ap report failed: %s", type(e).__name__)
         if ts_sample and ts_sample.get("available"):
             body["tailscale_online"] = ts_sample.get("online")
             body["tailscale_state"] = ts_sample.get("state")

@@ -1810,6 +1810,8 @@ class H(BaseHTTPRequestHandler):
             self._json(200, self.server.control.summary()); return
         if path == "/web/control/sentry":
             self._json(200, self.server.control.sentry_state()); return
+        if path == "/web/control/wifi-aps":
+            self._json(200, self.server.control.wifi_ap_state()); return
         try: days = max(1, min(90, int(q.get("days", 14))))
         except ValueError: days = 14
         try: n = max(1, min(500, int(q.get("n", 20))))
@@ -1974,6 +1976,18 @@ class H(BaseHTTPRequestHandler):
                 resume_now=bool(body.get("resume_now", False)),
             )
             self._json(200, dict(ok=True, pause=st, queued_command=cmd)); return
+        if path in ("/web/control/wifi-aps/add", "/web/control/wifi-aps/edit", "/web/control/wifi-aps/delete"):
+            try:
+                if path.endswith("/add"):
+                    st = ctrl.wifi_ap_add(body.get("ssid"), body.get("security", "wpa"), body.get("password"), body.get("priority"))
+                elif path.endswith("/edit"):
+                    st = ctrl.wifi_ap_edit(body.get("ssid"), body.get("new_ssid"), body.get("security"),
+                                           body.get("password"), body.get("priority"))
+                else:
+                    st = ctrl.wifi_ap_delete(body.get("ssid"))
+            except ValueError as e:
+                self._json(400, dict(ok=False, error=str(e), wifi_aps=ctrl.wifi_ap_state())); return
+            self._json(200, dict(ok=True, wifi_aps=st)); return
         if path == "/web/control/sentry":
             try:
                 st = ctrl.set_sentry_settings(
@@ -2726,9 +2740,9 @@ def settings_page(local, ctrl):
     storage = storage.replace("<h2>儲存空間 <small>目前佔用容量</small></h2>", "<div class='sect'><h2>儲存空間</h2><a href='/manage/storage'>明細 ›</a></div>")
     doc = ("<!doctype html><html lang='zh-Hant'><head><meta charset='utf-8'>"
            "<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'><meta name='color-scheme' content='dark'>"
-           "<title>設定 · TeslaUSB</title><style>%s</style></head><body><main><header class='top'></header>%s%s%s%s"
+           "<title>設定 · TeslaUSB</title><style>%s</style></head><body><main><header class='top'></header>%s%s%s%s%s"
            "</main><script>%s</script></body></html>") % (
-        CSS + MG.STORAGE_CSS + CONTROL_CSS + PAGE_CSS + SENTRY_CSS, upload_control_html(ctrl), sentry_settings_html(ctrl), chime, storage, JS + CONTROL_JS + SENTRY_JS)
+        CSS + MG.STORAGE_CSS + CONTROL_CSS + PAGE_CSS + SENTRY_CSS + WIFI_APS_CSS, upload_control_html(ctrl), sentry_settings_html(ctrl), wifi_aps_settings_html(ctrl), chime, storage, JS + CONTROL_JS + SENTRY_JS + WIFI_APS_JS)
     return UI.decorate(doc, "settings", "設定", HELP_SETTINGS)
 
 
@@ -3717,3 +3731,168 @@ def _diag_state_html(data, ctrl):
 
 if __name__ == "__main__":
     main()
+
+
+
+# ---- Wi-Fi AP settings card ----
+def _wifi_sync_badge(st):
+    sync = st.get("sync")
+    if sync == "synced":
+        return "<span class='pill ok' id='wifi-sync'>已與 Pi 同步</span>"
+    if sync == "pending":
+        return "<span class='pill warn' id='wifi-sync'>待 Pi 上線套用</span>"
+    if sync == "error":
+        return "<span class='pill bad' id='wifi-sync'>Pi 套用失敗</span>"
+    return "<span class='pill' id='wifi-sync'>Pi 尚未回報</span>"
+
+
+def wifi_aps_rows_html(st):
+    rows = []
+    for a in st.get("aps") or []:
+        ssid = a.get("ssid") or ""
+        sec = "開放網路（無密碼）" if a.get("security") == "open" else ("WPA/WPA2 密碼" + ("" if a.get("has_password") else "（未設定密碼）"))
+        sub = "%s · 優先順序 %s" % (sec, esc(a.get("priority", 0)))
+        if a.get("locked"):
+            rows.append(
+                "<div class='setrow wifi-ap locked' data-ssid=\"%s\"><div class='lbl'>%s <span class='pill lock'>🔒 最近連線・已鎖定</span>"
+                "<small>%s</small></div><div class='btnrow'><button type='button' class='btn' disabled aria-disabled='true'>修改</button>"
+                "<button type='button' class='btn danger' disabled aria-disabled='true'>刪除</button></div></div>"
+                % (esc(ssid), esc(ssid), esc(sub)))
+        else:
+            rows.append(
+                "<div class='setrow wifi-ap' data-ssid=\"%s\"><div class='lbl'>%s<small>%s</small></div><div class='btnrow'>"
+                "<button type='button' class='btn' onclick='wifiEdit(this)'>修改</button>"
+                "<button type='button' class='btn danger' onclick='wifiDelete(this)'>刪除</button></div></div>"
+                % (esc(ssid), esc(ssid), esc(sub)))
+    if not rows:
+        rows.append("<div class='setrow'><div class='lbl muted'>%s</div></div>" % (
+            "尚未設定 AP" if st.get("known") else "等待 Pi 連上 Server 回報目前的 AP 清單"))
+    return "".join(rows)
+
+
+def wifi_aps_settings_html(ctrl):
+    if ctrl is None:
+        return ""
+    st = ctrl.wifi_ap_state()
+    full = st["count"] >= st["max_aps"]
+    err = ("<div class='ctrl-msg bad' id='wifi-err'>Pi 套用失敗：%s</div>" % esc(st.get("pi_error") or "")) if st.get("sync") == "error" else "<div class='ctrl-msg' id='wifi-err' hidden></div>"
+    return (
+        "<div class='sect'><h2>Wi-Fi 基地台（AP）設定</h2><span class='wifi-badges'><span class='pill' id='wifi-count'>%d / %d</span> %s</span></div>"
+        "<div class='setlist' id='wifi-list'>%s</div>"
+        "<div class='wifi-note'>前一個連線的 AP 無法修改或刪除，避免改錯斷聯。</div>"
+        "<div class='btnrow wifi-actions'><button type='button' class='btn primary' id='wifi-add-btn' onclick='wifiAdd()' %s>新增 AP</button></div>"
+        "<div class='setlist wifi-form' id='wifi-form' hidden>"
+        "<div class='setrow'><div class='lbl' id='wifi-form-title'>新增 AP</div></div>"
+        "<div class='setrow'><label class='lbl' for='wifi-ssid'>SSID</label><input type='text' id='wifi-ssid' maxlength='32' autocomplete='off' autocapitalize='off' spellcheck='false'></div>"
+        "<div class='setrow'><label class='lbl' for='wifi-sec'>加密方式</label><select id='wifi-sec' onchange='wifiSecChange()'>"
+        "<option value='wpa'>WPA/WPA2 密碼</option><option value='open'>開放網路（無密碼）</option></select></div>"
+        "<div class='setrow' id='wifi-pw-row'><label class='lbl' for='wifi-pw'>密碼<small id='wifi-pw-hint'>8–63 個字元</small></label>"
+        "<input type='password' id='wifi-pw' autocomplete='new-password'></div>"
+        "<div class='setrow'><label class='lbl' for='wifi-prio'>優先順序<small>數字越大越優先</small></label>"
+        "<input type='number' id='wifi-prio' min='-999' max='999' step='1' inputmode='numeric' placeholder='自動'></div>"
+        "<div class='setrow'><div class='btnrow'><button type='button' class='btn' onclick='wifiCancel()'>取消</button>"
+        "<button type='button' class='btn primary' id='wifi-save' onclick='wifiSave()'>儲存</button></div></div>"
+        "</div>"
+        "<div class='ctrl-msg' id='wifi-msg'></div>%s"
+    ) % (st["count"], st["max_aps"], _wifi_sync_badge(st), wifi_aps_rows_html(st),
+         "disabled" if (full or not st.get("known")) else "", err)
+
+
+WIFI_APS_CSS = """
+.wifi-badges{display:inline-flex;gap:6px;align-items:center}
+.pill.lock{color:var(--accent);background:color-mix(in srgb,var(--accent) 14%%,transparent)}
+.wifi-ap .lbl{min-width:0;overflow-wrap:anywhere}
+.wifi-ap.locked .btn[disabled]{opacity:.35;cursor:not-allowed}
+.wifi-note{font-size:12px;color:var(--mut);margin:6px 4px 0}
+.wifi-actions{margin-top:10px;justify-content:flex-end}
+.wifi-form{margin-top:10px}
+.wifi-form input[type=text],.wifi-form input[type=password],.wifi-form input[type=number],.wifi-form select{min-height:38px;border-radius:10px;border:1px solid var(--line);background:var(--panel2);color:var(--txt);font-size:16px;padding:0 10px;max-width:60%%;min-width:0}
+.wifi-form .lbl{flex:none}
+.ctrl-msg.bad{color:var(--bad)}
+"""
+
+WIFI_APS_JS = r"""
+var wifiEditSsid=null, wifiEditHadPw=false, wifiState=null;
+function wifiEsc(s){ return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];}); }
+function wifiMsg(t,bad){ var m=document.getElementById('wifi-msg'); if(m){ m.textContent=t||''; m.className='ctrl-msg'+(bad?' bad':''); } }
+function wifiRender(st){
+  if(!st) return; wifiState=st;
+  var list=document.getElementById('wifi-list'); if(!list) return;
+  var h='';
+  (st.aps||[]).forEach(function(a){
+    var sec=a.security==='open'?'開放網路（無密碼）':('WPA/WPA2 密碼'+(a.has_password?'':'（未設定密碼）'));
+    var sub=wifiEsc(sec)+' · 優先順序 '+wifiEsc(a.priority);
+    if(a.locked){
+      h+="<div class='setrow wifi-ap locked' data-ssid=\""+wifiEsc(a.ssid)+"\"><div class='lbl'>"+wifiEsc(a.ssid)+" <span class='pill lock'>🔒 最近連線・已鎖定</span><small>"+sub+"</small></div><div class='btnrow'><button type='button' class='btn' disabled aria-disabled='true'>修改</button><button type='button' class='btn danger' disabled aria-disabled='true'>刪除</button></div></div>";
+    }else{
+      h+="<div class='setrow wifi-ap' data-ssid=\""+wifiEsc(a.ssid)+"\"><div class='lbl'>"+wifiEsc(a.ssid)+"<small>"+sub+"</small></div><div class='btnrow'><button type='button' class='btn' onclick='wifiEdit(this)'>修改</button><button type='button' class='btn danger' onclick='wifiDelete(this)'>刪除</button></div></div>";
+    }
+  });
+  if(!h) h="<div class='setrow'><div class='lbl'>"+(st.known?'尚未設定 AP':'等待 Pi 連上 Server 回報目前的 AP 清單')+"</div></div>";
+  list.innerHTML=h;
+  var c=document.getElementById('wifi-count'); if(c) c.textContent=st.count+' / '+st.max_aps;
+  var b=document.getElementById('wifi-sync');
+  if(b){ var m={synced:['ok','已與 Pi 同步'],pending:['warn','待 Pi 上線套用'],error:['bad','Pi 套用失敗'],unknown:['','Pi 尚未回報']}[st.sync]||['','Pi 尚未回報']; b.className='pill '+m[0]; b.textContent=m[1]; }
+  var add=document.getElementById('wifi-add-btn'); if(add) add.disabled=(st.count>=st.max_aps)||!st.known;
+  var e=document.getElementById('wifi-err'); if(e){ if(st.sync==='error'){ e.hidden=false; e.className='ctrl-msg bad'; e.textContent='Pi 套用失敗：'+(st.pi_error||''); } else { e.hidden=true; } }
+}
+function wifiRefresh(){ fetch('/web/control/wifi-aps').then(function(r){return r.json();}).then(wifiRender).catch(function(){}); }
+function wifiRowSsid(btn){ return btn.closest('.wifi-ap').getAttribute('data-ssid'); }
+function wifiFind(ssid){ var l=(wifiState&&wifiState.aps)||[]; for(var i=0;i<l.length;i++) if(l[i].ssid===ssid) return l[i]; return null; }
+function wifiSecChange(){ var o=document.getElementById('wifi-sec').value==='open'; document.getElementById('wifi-pw-row').style.display=o?'none':''; }
+function wifiShowForm(title){ document.getElementById('wifi-form-title').textContent=title; document.getElementById('wifi-form').hidden=false; wifiSecChange(); }
+function wifiAdd(){
+  wifiEditSsid=null; wifiEditHadPw=false;
+  document.getElementById('wifi-ssid').value=''; document.getElementById('wifi-sec').value='wpa';
+  document.getElementById('wifi-pw').value=''; document.getElementById('wifi-prio').value='';
+  document.getElementById('wifi-pw-hint').textContent='8–63 個字元';
+  wifiShowForm('新增 AP'); wifiMsg('');
+}
+function wifiEdit(btn){
+  var ssid=wifiRowSsid(btn); var a=wifiFind(ssid)||{ssid:ssid,security:'wpa'};
+  wifiEditSsid=ssid; wifiEditHadPw=!!a.has_password;
+  document.getElementById('wifi-ssid').value=ssid; document.getElementById('wifi-sec').value=a.security||'wpa';
+  document.getElementById('wifi-pw').value=''; document.getElementById('wifi-prio').value=(a.priority==null?'':a.priority);
+  document.getElementById('wifi-pw-hint').textContent=wifiEditHadPw?'留空代表維持原密碼':'8–63 個字元';
+  wifiShowForm('修改 AP'); wifiMsg('');
+}
+function wifiCancel(){ document.getElementById('wifi-form').hidden=true; document.getElementById('wifi-pw').value=''; wifiEditSsid=null; }
+function wifiPost(path,body,okText){
+  wifiMsg('儲存中…');
+  return fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-TeslaUSB-UI':'1'},body:JSON.stringify(body)})
+   .then(function(r){ return r.json().then(function(d){ return {ok:r.ok,d:d}; }); })
+   .then(function(res){
+     if(res.d&&res.d.wifi_aps) wifiRender(res.d.wifi_aps);
+     if(!res.ok){ wifiMsg(res.d.error||'儲存失敗',true); return false; }
+     var st=res.d.wifi_aps||{};
+     wifiMsg(st.sync==='pending'?(st.pi_connected?'已儲存，Pi 連線中，稍後自動套用':'已儲存，待 Pi 上線套用'):okText);
+     return true;
+   }).catch(function(e){ wifiMsg('連線錯誤：'+e,true); return false; });
+}
+function wifiSave(){
+  var ssid=document.getElementById('wifi-ssid').value;
+  var sec=document.getElementById('wifi-sec').value;
+  var pw=document.getElementById('wifi-pw').value;
+  var pr=document.getElementById('wifi-prio').value.trim();
+  if(!ssid.trim()){ wifiMsg('SSID 不可空白',true); return; }
+  var body={ssid:ssid,security:sec};
+  if(pr!==''){ var n=parseInt(pr,10); if(isNaN(n)||String(n)!==pr){ wifiMsg('優先順序請輸入整數',true); return; } body.priority=n; }
+  if(sec==='wpa'&&pw!=='') body.password=pw;
+  var p;
+  if(wifiEditSsid===null){
+    if(sec==='wpa'&&pw===''){ wifiMsg('WPA/WPA2 加密的 AP 必須輸入密碼',true); return; }
+    p=wifiPost('/web/control/wifi-aps/add',body,'已儲存');
+  }else{
+    body.ssid=wifiEditSsid; body.new_ssid=ssid;
+    p=wifiPost('/web/control/wifi-aps/edit',body,'已儲存');
+  }
+  p.then(function(ok){ if(ok) wifiCancel(); });
+}
+function wifiDelete(btn){
+  var ssid=wifiRowSsid(btn);
+  if(!confirm('確定要刪除 AP「'+ssid+'」？')) return;
+  wifiPost('/web/control/wifi-aps/delete',{ssid:ssid},'已刪除');
+}
+document.addEventListener('DOMContentLoaded', function(){ if(document.getElementById('wifi-list')){ wifiRefresh(); setInterval(wifiRefresh, 15000); } });
+"""
+

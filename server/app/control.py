@@ -15,6 +15,8 @@ import threading
 import time
 import uuid
 
+import wifi_aps as WA
+
 VALID_COMMAND_TYPES = (
     "interrupt_upload",
     "resume_upload",
@@ -282,6 +284,7 @@ class ControlStore:
             if "ssid" in data and data["ssid"] is not None:
                 cur["current_ssid"] = data["ssid"]
             self._kv_set("daemon_presence", cur)
+            self._wifi_note_heartbeat_locked(data)
             self._conn.commit()
             self._bump()
             return self.get_daemon_status()
@@ -530,6 +533,7 @@ class ControlStore:
             version=self._version,
             upload_paused=self.get_pause(),
             sentry_settings=self.get_sentry_settings(),
+            wifi_ap_settings=self.wifi_ap_daemon_payload(),
             excludes=self.list_excludes(),
             commands=commands,
         )
@@ -810,6 +814,242 @@ class ControlStore:
                 milestones=milestones,
                 counts=dict(basic=c_basic, advanced=c_adv, total=c_basic + c_adv, errors=c_err),
             )
+
+
+    # ---- Wi-Fi AP settings (max 4; last-connected AP locked) ----
+    def _wifi_cfg_locked(self):
+        st = self._kv_get("wifi_ap_settings")
+        if not isinstance(st, dict):
+            st = {}
+        st.setdefault("revision", 0)
+        st.setdefault("desired", None)       # pending desired list (may hold passwords) or None
+        st.setdefault("reported", None)      # sanitized list last reported by Pi
+        st.setdefault("reported_at", None)
+        st.setdefault("pi_revision", None)
+        st.setdefault("pi_status", None)
+        st.setdefault("pi_error", None)
+        st.setdefault("pi_locked_ssid", None)
+        st.setdefault("last_known_ssid", None)
+        st.setdefault("updated_at", None)
+        return st
+
+    def _wifi_save_locked(self, st):
+        self._kv_set("wifi_ap_settings", st)
+        self._conn.commit()
+        # Pending passwords may sit in the DB until the Pi acks: keep DB files private.
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.chmod(self.db_path + suffix, 0o600)
+            except OSError:
+                pass
+        self._bump()
+
+    def _wifi_locked_ssid_locked(self, st):
+        if st.get("pi_locked_ssid"):
+            return st["pi_locked_ssid"]
+        d = self._kv_get("daemon_presence") or {}
+        if d.get("current_ssid") and d.get("current_ssid") != "-":
+            return d["current_ssid"]
+        if st.get("last_known_ssid"):
+            return st["last_known_ssid"]
+        try:
+            row = self._conn.execute(
+                "SELECT ssid FROM connectivity_events WHERE ssid IS NOT NULL AND ssid != '' "
+                "AND step IN ('ssid_connected','tailscale_connected','nas_connected') ORDER BY ts_epoch DESC, id DESC LIMIT 1"
+            ).fetchone()
+            if row and row["ssid"]:
+                return row["ssid"]
+        except sqlite3.Error:
+            pass
+        return None
+
+    def _wifi_note_heartbeat_locked(self, data):
+        st = self._wifi_cfg_locked()
+        changed = False
+        ssid = data.get("current_ssid", data.get("ssid"))
+        if isinstance(ssid, str) and ssid.strip() and ssid != "-":
+            if st.get("last_known_ssid") != ssid:
+                st["last_known_ssid"] = ssid
+                changed = True
+        if "last_connected_ssid" in data:
+            v = data.get("last_connected_ssid")
+            v = v if isinstance(v, str) and v.strip() and v != "-" else None
+            if v and st.get("pi_locked_ssid") != v:
+                st["pi_locked_ssid"] = v
+                changed = True
+        if "wifi_aps" in data and isinstance(data.get("wifi_aps"), list):
+            rep = WA.sanitize_reported_aps(data.get("wifi_aps"))
+            if rep != st.get("reported"):
+                st["reported"] = rep
+                changed = True
+            st["reported_at"] = time.time()
+        rev = data.get("wifi_aps_revision")
+        if isinstance(rev, int) and not isinstance(rev, bool):
+            st["pi_revision"] = rev
+            changed = True
+        status = data.get("wifi_aps_status")
+        if isinstance(status, str) and status in ("synced", "pending", "error"):
+            st["pi_status"] = status
+            st["pi_error"] = WA.redact_error(data.get("wifi_aps_error")) if status == "error" else None
+            changed = True
+        # Pi confirmed applied -> drop pending plaintext passwords from the Server DB.
+        if st.get("desired") is not None and st.get("pi_revision") == st.get("revision") and st.get("pi_status") == "synced":
+            st["desired"] = None
+            changed = True
+        if changed or "wifi_aps" in data:
+            self._kv_set("wifi_ap_settings", st)
+            for suffix in ("", "-wal", "-shm"):
+                try:
+                    os.chmod(self.db_path + suffix, 0o600)
+                except OSError:
+                    pass
+
+    def _wifi_current_list_locked(self, st):
+        """Editable base list: pending desired if any, else Pi-reported list."""
+        if st.get("desired") is not None:
+            return [dict(a) for a in st["desired"]], True
+        base = []
+        for a in st.get("reported") or []:
+            base.append(dict(ssid=a["ssid"], source_ssid=a["ssid"], security=a["security"],
+                             priority=a.get("priority", 0), has_password=a.get("has_password", False),
+                             keep_password=True))
+        return base, st.get("reported") is not None
+
+    def wifi_ap_state(self):
+        with self._lock:
+            st = self._wifi_cfg_locked()
+            cur, known = self._wifi_current_list_locked(st)
+            locked = self._wifi_locked_ssid_locked(st)
+            aps = []
+            for a in sorted(cur, key=lambda x: -int(x.get("priority") or 0)):
+                p = WA.public_ap(a)
+                p["locked"] = bool(locked and a["ssid"] == locked)
+                aps.append(p)
+            pending = st.get("desired") is not None
+            d = self.get_daemon_status()
+            if st.get("pi_status") == "error" and pending:
+                sync = "error"
+            elif pending:
+                sync = "pending"
+            elif st.get("reported") is not None:
+                sync = "synced"
+            else:
+                sync = "unknown"
+            return dict(
+                max_aps=WA.MAX_WIFI_APS, count=len(aps), aps=aps, known=known,
+                locked_ssid=locked, revision=st.get("revision", 0),
+                pending=pending, sync=sync, pi_status=st.get("pi_status"),
+                pi_error=st.get("pi_error") if sync == "error" else None,
+                pi_connected=bool(d.get("connected")), reported_at=st.get("reported_at"),
+                updated_at=st.get("updated_at"),
+            )
+
+    def _wifi_check_lock_locked(self, st, *ssids):
+        locked = self._wifi_locked_ssid_locked(st)
+        if locked and any(s == locked for s in ssids if s):
+            raise WA.WifiApError(WA.lock_message(locked))
+
+    def _wifi_commit_locked(self, st, new_list):
+        st["desired"] = new_list
+        st["revision"] = int(st.get("revision") or 0) + 1
+        st["updated_at"] = time.time()
+        if st.get("pi_status") == "error":
+            st["pi_status"] = "pending"
+            st["pi_error"] = None
+        self._wifi_save_locked(st)
+        return self.wifi_ap_state()
+
+    def wifi_ap_add(self, ssid, security="wpa", password=None, priority=None):
+        ssid = WA.validate_ssid(ssid)
+        security = WA.validate_security(security if security is not None else "wpa")
+        priority = WA.validate_priority(priority)
+        pw = WA.validate_password(password, required=(security == "wpa")) if security == "wpa" else None
+        with self._lock:
+            st = self._wifi_cfg_locked()
+            cur, known = self._wifi_current_list_locked(st)
+            if not known:
+                raise WA.WifiApError("尚未取得 Pi 目前的 AP 清單，請等 Pi 連上 Server 回報後再設定")
+            if any(a["ssid"] == ssid for a in cur):
+                raise WA.WifiApError("SSID「%s」已存在" % ssid)
+            if len(cur) >= WA.MAX_WIFI_APS:
+                raise WA.WifiApError("最多只能設定 %d 組 AP" % WA.MAX_WIFI_APS)
+            if priority is None:
+                priority = (min(int(a.get("priority") or 0) for a in cur) - 10) if cur else 0
+            entry = dict(ssid=ssid, source_ssid=None, security=security, priority=priority, keep_password=False)
+            if pw is not None:
+                entry["password"] = pw
+            cur.append(entry)
+            return self._wifi_commit_locked(st, cur)
+
+    def wifi_ap_edit(self, ssid, new_ssid=None, security=None, password=None, priority=None):
+        if not isinstance(ssid, str) or not ssid:
+            raise WA.WifiApError("缺少要修改的 SSID")
+        if new_ssid is not None:
+            new_ssid = WA.validate_ssid(new_ssid)
+        if security is not None:
+            security = WA.validate_security(security)
+        priority = WA.validate_priority(priority)
+        with self._lock:
+            st = self._wifi_cfg_locked()
+            cur, known = self._wifi_current_list_locked(st)
+            idx = next((i for i, a in enumerate(cur) if a["ssid"] == ssid), None)
+            if idx is None:
+                raise WA.WifiApError("找不到 SSID「%s」" % ssid)
+            a = dict(cur[idx])
+            self._wifi_check_lock_locked(st, ssid, a.get("source_ssid"), new_ssid)
+            target_sec = security if security is not None else a["security"]
+            pw = None
+            if target_sec == "wpa":
+                was_wpa_with_pw = a["security"] == "wpa" and (a.get("keep_password") or a.get("password") or a.get("has_password"))
+                pw = WA.validate_password(password, required=not was_wpa_with_pw)
+            if new_ssid and new_ssid != ssid and any(b["ssid"] == new_ssid for b in cur):
+                raise WA.WifiApError("SSID「%s」已存在" % new_ssid)
+            if new_ssid:
+                a["ssid"] = new_ssid
+            a["security"] = target_sec
+            if priority is not None:
+                a["priority"] = priority
+            if target_sec == "open":
+                a.pop("password", None)
+                a["keep_password"] = False
+                a["has_password"] = False
+            elif pw is not None:
+                a["password"] = pw
+                a["keep_password"] = False
+                a["has_password"] = True
+            else:
+                if not a.get("password"):
+                    a["keep_password"] = True
+            cur[idx] = a
+            return self._wifi_commit_locked(st, cur)
+
+    def wifi_ap_delete(self, ssid):
+        if not isinstance(ssid, str) or not ssid:
+            raise WA.WifiApError("缺少要刪除的 SSID")
+        with self._lock:
+            st = self._wifi_cfg_locked()
+            cur, known = self._wifi_current_list_locked(st)
+            idx = next((i for i, a in enumerate(cur) if a["ssid"] == ssid), None)
+            if idx is None:
+                raise WA.WifiApError("找不到 SSID「%s」" % ssid)
+            self._wifi_check_lock_locked(st, ssid, cur[idx].get("source_ssid"))
+            del cur[idx]
+            return self._wifi_commit_locked(st, cur)
+
+    def wifi_ap_daemon_payload(self):
+        """Desired list for the Pi (includes pending passwords; daemon channel only)."""
+        with self._lock:
+            st = self._wifi_cfg_locked()
+            if st.get("desired") is None:
+                return None
+            aps = []
+            for a in st["desired"]:
+                e = dict(ssid=a["ssid"], source_ssid=a.get("source_ssid"), security=a["security"],
+                         priority=int(a.get("priority") or 0), keep_password=bool(a.get("keep_password")))
+                if a.get("password"):
+                    e["password"] = a["password"]
+                aps.append(e)
+            return dict(revision=st.get("revision", 0), aps=aps, locked_ssid=self._wifi_locked_ssid_locked(st))
 
     def summary(self):
         with self._lock:
