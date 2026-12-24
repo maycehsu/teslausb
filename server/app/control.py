@@ -23,6 +23,7 @@ VALID_COMMAND_TYPES = (
     "exclude_event",
     "delete_event",
     "sync_chime",
+    "restart_transfer",
     "custom",
 )
 VALID_CATEGORIES = ("SentryClips", "SavedClips", "RecentClips")
@@ -420,6 +421,47 @@ class ControlStore:
             self._conn.commit()
             self._bump()
             return cmd
+
+    RESTART_STALE_SEC = 180.0
+
+    def restart_transfer_status(self):
+        """Latest restart_transfer command (for UI feedback), or None."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM commands WHERE type='restart_transfer' ORDER BY created_at DESC LIMIT 1"
+            ).fetchone()
+            return self._row_to_cmd(row)
+
+    def request_restart_transfer(self, updated_by="web-ui", live_uploading=False):
+        """Queue a restart_transfer command for the Pi.
+        Returns (http_status, payload). Rejects when Pi offline, uploading, paused, or already pending."""
+        now = time.time()
+        with self._lock:
+            ds = self.get_daemon_status()
+            if not ds.get("connected"):
+                return 409, dict(ok=False, error="offline", message="Pi 目前離線，無法重啟傳輸")
+            if ds.get("upload_state") == "uploading" or live_uploading:
+                return 409, dict(ok=False, error="uploading", message="目前正在傳輸中")
+            if self.get_pause().get("paused"):
+                return 409, dict(ok=False, error="paused", message="上傳已暫停，請先恢復上傳")
+            rows = self._conn.execute(
+                "SELECT * FROM commands WHERE type='restart_transfer' AND status IN ('queued', 'dispatched') ORDER BY created_at ASC"
+            ).fetchall()
+            for r in rows:
+                ref = r["dispatched_at"] or r["created_at"]
+                if now - float(ref) > self.RESTART_STALE_SEC:
+                    self._conn.execute(
+                        "UPDATE commands SET status='failed', completed_at=?, result=? WHERE id=?",
+                        (now, json.dumps({"error": "timeout", "message": "Pi 未在時限內回應"}), r["id"]),
+                    )
+                else:
+                    self._conn.commit()
+                    return 200, dict(ok=True, duplicate=True, command=self._row_to_cmd(r),
+                                     message="已送出重啟傳輸指令，等待 Pi 回應…")
+            cmd = self._insert_command("restart_transfer", dict(requested_by=str(updated_by or "web-ui")[:64]))
+            self._conn.commit()
+            self._bump()
+            return 200, dict(ok=True, duplicate=False, command=cmd, message="已送出重啟傳輸指令…")
 
     def list_commands(self, status=None, limit=50):
         limit = max(1, min(200, int(limit)))

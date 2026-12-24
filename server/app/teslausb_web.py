@@ -1475,6 +1475,7 @@ function tick(){
     var open=$$('details',live).map(function(d){return d.open});
     live.innerHTML=t; lastFull=Date.now(); $$('details',live).forEach(function(d,i){if(open[i])d.open=true;});
     applyFolds();
+    if(window.rtApply)window.rtApply();
     var d=new Date(); if(stamp)stamp.textContent='更新於 '+pad(d.getHours())+':'+pad(d.getMinutes())+':'+pad(d.getSeconds());
     if(pulse)pulse.className='pulse';
     return refreshChime();
@@ -1812,6 +1813,8 @@ class H(BaseHTTPRequestHandler):
             self._json(200, self.server.control.sentry_state()); return
         if path == "/web/control/wifi-aps":
             self._json(200, self.server.control.wifi_ap_state()); return
+        if path == "/web/control/restart-transfer":
+            self._json(200, self._restart_transfer_state(q.get("id"))); return
         try: days = max(1, min(90, int(q.get("days", 14))))
         except ValueError: days = 14
         try: n = max(1, min(500, int(q.get("n", 20))))
@@ -1959,6 +1962,24 @@ class H(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _live_uploading(self):
+        try:
+            if LIVE is None:
+                return False
+            ls = LIVE.snapshot()
+            return any(c.get("active") for c in (ls.get("conns") or {}).values())
+        except Exception:
+            return False
+
+    def _restart_transfer_state(self, cid=None):
+        ctrl = self.server.control
+        cmd = ctrl.get_command(cid) if cid else None
+        if cmd is None or cmd.get("type") != "restart_transfer":
+            cmd = ctrl.restart_transfer_status()
+        ds = ctrl.get_daemon_status()
+        return dict(command=cmd, connected=bool(ds.get("connected")), upload_state=ds.get("upload_state"),
+                    live_uploading=self._live_uploading(), paused=bool(ctrl.get_pause().get("paused")), t=time.time())
+
     def _handle_web_control_post(self, path):
         if not self._same_origin_ui_ok():
             self._json(403, dict(error="forbidden")); return
@@ -1988,6 +2009,9 @@ class H(BaseHTTPRequestHandler):
             except ValueError as e:
                 self._json(400, dict(ok=False, error=str(e), wifi_aps=ctrl.wifi_ap_state())); return
             self._json(200, dict(ok=True, wifi_aps=st)); return
+        if path == "/web/control/restart-transfer":
+            code, payload = ctrl.request_restart_transfer(updated_by="web-ui", live_uploading=self._live_uploading())
+            self._json(code, payload); return
         if path == "/web/control/sentry":
             try:
                 st = ctrl.set_sentry_settings(
@@ -2489,7 +2513,7 @@ def overview_page(data, days, n, local=False, ctrl=None):
            "<header class='top'></header>"
            "<div id='live' data-src='/fragment/overview'>%s</div>"
            "</main><script>%s</script></body></html>") % (
-        CSS + MG.STORAGE_CSS + CONTROL_CSS + PAGE_CSS, overview_html(data, days, n, ctrl), JS + CONTROL_JS + OV_JS)
+        CSS + MG.STORAGE_CSS + CONTROL_CSS + PAGE_CSS + RESTART_CSS, overview_html(data, days, n, ctrl), JS + CONTROL_JS + OV_JS + RESTART_JS)
     return UI.decorate(doc, "home", "總覽", HELP_OVERVIEW % esc(data["origin"]), subtitle_html=stamp)
 
 
@@ -2593,12 +2617,101 @@ HELP_DIAG = ("<h3>5 步驟</h3><ol><li>掃描 SSID（含訊號強度）</li><li>
              "<h3>Wi-Fi 訊號紀錄</h3><p>只列出三種：<b>連上區間</b>（連上某個 Wi-Fi 的起訖時間、時長與訊號）、<b>掃到設定 SSID</b>（掃到已設定的 Wi-Fi）、<b>掃到但連不上</b>（掃到已設定的 Wi-Fi 但沒有連上）。沒有掃到已設定 Wi-Fi 的掃描不列出。設定的 SSID 預設為 Pi 曾經連上的 SSID，也可用伺服器環境變數 CONFIGURED_SSIDS 指定。</p><p>連線階段與 Wi-Fi 紀錄預設只顯示最近 5 筆，其餘在「顯示更早的紀錄」展開。</p><p>Pi 每 15 秒檢查一次 Wi-Fi，SSID 或 Server 連線狀態改變時記一筆，平常每 5 分鐘記一次；紀錄在 Pi 下次連上 Server 時帶回。時間是 Pi 的時鐘。</p>")
 
 
+RESTART_CSS = """
+.rtbtn{flex:none;min-width:76px;border-radius:16px;border:1px solid color-mix(in srgb,var(--accent) 45%,var(--line));background:color-mix(in srgb,var(--accent) 14%,var(--panel));color:var(--txt);font-size:13px;font-weight:600;cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;padding:8px 12px;touch-action:manipulation}
+.rtbtn .gi{font-size:17px;line-height:1}
+.rtbtn:disabled{opacity:.45;cursor:not-allowed}
+.rtbtn.attn{border-color:color-mix(in srgb,var(--warn) 70%,transparent);box-shadow:0 0 0 3px color-mix(in srgb,var(--warn) 18%,transparent)}
+.rtbtn.compact{flex-direction:row;min-width:0;padding:5px 11px;border-radius:999px;font-size:12.5px;gap:5px}
+.rtbtn.compact .gi{font-size:14px}
+.rt-msg{margin:8px 2px 0;font-size:12.5px;color:var(--mut)}
+.rt-msg.ok{color:var(--ok)}.rt-msg.bad{color:var(--bad)}
+.rt-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:8px 0 2px}
+.rt-bar .rt-msg{margin:0}
+"""
+
+RESTART_JS = r"""(function(){
+var busy=false, pendingId=null, pendingSince=0, timer=null, msgText='', msgCls='';
+function btns(){return Array.prototype.slice.call(document.querySelectorAll('.rtbtn'));}
+function showMsg(){Array.prototype.forEach.call(document.querySelectorAll('.rt-msg'),function(m){m.textContent=msgText;m.className='rt-msg'+(msgCls?' '+msgCls:'');m.hidden=!msgText;});}
+function setMsg(t,c){msgText=t||'';msgCls=c||'';showMsg();}
+function apply(){
+  showMsg();
+  if(!busy&&!pendingId)return;
+  btns().forEach(function(b){b.disabled=true;});
+}
+window.rtApply=apply;
+function stopPoll(){if(timer){clearInterval(timer);timer=null;}pendingId=null;}
+function finish(t,c){stopPoll();busy=false;setMsg(t,c);setTimeout(function(){btns().forEach(function(b){ if(b.getAttribute('data-avail')==='1')b.disabled=false;});},1500);}
+function poll(){
+  if(!pendingId)return;
+  fetch('/web/control/restart-transfer?id='+encodeURIComponent(pendingId),{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
+    var c=d.command||{};
+    var uploading=(d.upload_state==='uploading')||d.live_uploading;
+    if(c.status==='failed'){var res=c.result||{};finish('Pi 無法重啟傳輸：'+(res.message||res.error||'未知原因'),'bad');return;}
+    if(c.status==='acked'){
+      if(uploading){finish('傳輸已重新開始','ok');return;}
+      setMsg('Pi 已收到指令，正在重新開始傳輸…','');
+      if(Date.now()-pendingSince>90000){finish('Pi 已收到指令；若沒有開始傳輸，請查看診斷頁紀錄','');}
+      return;
+    }
+    setMsg('已送出重啟傳輸指令，等待 Pi 回應…','');
+    if(Date.now()-pendingSince>120000){finish('Pi 尚未回應重啟傳輸指令，請確認 Pi 是否在線','bad');}
+  }).catch(function(){});
+}
+document.addEventListener('click',function(ev){
+  var b=ev.target&&ev.target.closest?ev.target.closest('.rtbtn'):null;
+  if(!b)return;
+  ev.preventDefault();
+  if(busy||pendingId||b.disabled)return;
+  busy=true; btns().forEach(function(x){x.disabled=true;});
+  setMsg('已送出重啟傳輸指令…','');
+  fetch('/web/control/restart-transfer',{method:'POST',headers:{'Content-Type':'application/json','X-TeslaUSB-UI':'1'},body:'{}'})
+   .then(function(r){return r.json().then(function(d){return [r.ok,d];});})
+   .then(function(x){
+     var d=x[1]||{};
+     if(!x[0]||!d.ok){finish(d.message||('失敗：'+(d.error||'unknown')),'bad');return;}
+     pendingId=d.command&&d.command.id; pendingSince=Date.now();
+     setMsg('已送出重啟傳輸指令，等待 Pi 回應…','');
+     if(timer)clearInterval(timer); timer=setInterval(poll,2000); poll();
+   }).catch(function(e){finish('連線錯誤：'+e,'bad');});
+});
+})();
+"""
+
+
+def restart_transfer_button_html(ctrl, data=None, compact=False, sessions=None):
+    if ctrl is None:
+        return ""
+    ds = ctrl.get_daemon_status() or {}
+    online = bool(ds.get("connected"))
+    uploading = ds.get("upload_state") == "uploading"
+    v = (data or {}).get("live") if isinstance(data, dict) else None
+    if v and v.get("state") in ("running", "stalled"):
+        uploading = True
+    paused = bool(ctrl.get_pause().get("paused"))
+    avail = online and not uploading and not paused
+    why = "" if avail else ("Pi 離線" if not online else ("傳輸中" if uploading else "上傳已暫停"))
+    attn = False
+    if avail and sessions:
+        try:
+            attn = session_status(sessions[0])[2] in ("bad", "warn") or sessions[0].get("outcome") in ("failed", "pending")
+        except Exception:
+            attn = False
+    cls = "rtbtn" + (" compact" if compact else "") + (" attn" if attn else "")
+    label = "重啟傳輸"
+    title = "讓 Pi 立即重新開始一輪傳輸（不必等待 Wi-Fi 斷線重連）" if avail else ("無法重啟傳輸：" + why)
+    return ("<button type='button' class='%s' data-avail='%d'%s title='%s' aria-label='%s'>"
+            "<span class='gi'>↻</span><span>%s</span></button>" % (
+                cls, 1 if avail else 0, "" if avail else " disabled", esc(title), label, label))
+
+
 def diagnostics_page(data, ctrl, level="basic"):
     doc = ("<!doctype html><html lang='zh-Hant'><head><meta charset='utf-8'>"
            "<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'><meta name='color-scheme' content='dark'>"
            "<title>診斷 · TeslaUSB</title><style>%s</style></head><body><main><header class='top'></header>%s"
            "</main><script>%s</script></body></html>") % (
-        CSS + MG.STORAGE_CSS + CONTROL_CSS + PAGE_CSS + LOG_CSS + SESSION_CSS + MORE_FOLD_CSS + SPEED_STATS_CSS, diagnostics_html(data, ctrl, level), CONTROL_JS + SPEED_STATS_JS)
+        CSS + MG.STORAGE_CSS + CONTROL_CSS + PAGE_CSS + LOG_CSS + SESSION_CSS + MORE_FOLD_CSS + SPEED_STATS_CSS + RESTART_CSS, diagnostics_html(data, ctrl, level), CONTROL_JS + SPEED_STATS_JS + RESTART_JS)
     return UI.decorate(doc, "diag", "診斷", HELP_DIAG)
 
 
@@ -3518,6 +3631,9 @@ def overview_html(data, days, n, ctrl=None):
         btn = ("<button type='button' class='pbtn2%s' id='pausebtn' data-paused='%d' onclick='ovTogglePause(this)'>"
                "<span class='gi'>%s</span><span>%s</span></button>" % (
                    " paused" if paused else "", 1 if paused else 0, "▶" if paused else "❚❚", "恢復" if paused else "暫停"))
+    if ctrl is not None:
+        btn = restart_transfer_button_html(ctrl, data, sessions=sessions) + btn
+    rt_msg = "<div class='rt-msg' hidden></div>" if ctrl is not None else ""
     links = []
     for label, val in (("Pi", pi), ("Tailscale", ts), ("Server", nas)):
         links.append("<a class='lk %s' href='/diagnostics'><i></i><span class='lk-t'>%s</span><span class='lk-s'>%s</span></a>" % (
@@ -3565,13 +3681,14 @@ def overview_html(data, days, n, ctrl=None):
         "<div class='hero'><div class='hero-top'><div><div class='hero-name'>TeslaUSB</div><div class='hero-sub'>Pi Zero 2 W · Server</div></div>"
         "<div class='chips'>%s</div></div>"
         "<div class='hero-mid'><div class='hero-state'>%s<span class='hero-dur'>%s</span></div><div class='hero-acts'>%s</div></div>"
+        "%s"
         "<div class='links3'>%s</div><hr>"
         "<div class='kpi3'>"
         "<div><span class='ki ib blue'>%s</span><div class='kv'>%s</div><div class='kl'>%s</div></div>"
         "<div><span class='ki ib green'>%s</span><div class='kv'>%s</div><div class='kl'>%s</div></div>"
         "<div><span class='ki ib orange'>%s</span><div class='kv'>%s</div><div class='kl'>%s</div></div>"
         "</div></div>" % (
-            "".join(chips), state, esc(dur), btn, "".join(links),
+            "".join(chips), state, esc(dur), btn, rt_msg, "".join(links),
             _isvg(GI["disk"]), k1v, esc(k1l),
             _isvg(GI["video"]), k2v, esc(k2l),
             _isvg(GI["wifi"]), k3v, esc(k3l)))
@@ -3657,6 +3774,8 @@ def diagnostics_html(data, ctrl, level="basic"):
             "</div>"
             "<details class='dv-raw' id='pistate'><summary style='color:var(--accent)'>Pi 目前狀態與最近連線流程 ›</summary>%s</details>"
             "</div>" % (len(sessions), ok_n, bad_n, files, esc(R.hb(nbytes)), conn_n, _diag_state_html(data, ctrl)))
+        if ctrl is not None:
+            h.append("<div class='rt-bar'>%s<span class='rt-msg' hidden></span></div>" % restart_transfer_button_html(ctrl, data, compact=True, sessions=sessions))
         h.append(connlog_head_html())
         try:
             h.append(ssid_speed_card_html(sessions))

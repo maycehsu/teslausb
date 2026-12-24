@@ -241,6 +241,14 @@ function wait_for_archive_to_be_unreachable () {
         rm /tmp/archive_is_unreachable
         break
       fi
+      # Manual "restart transfer" from the Dashboard (teslausb-daemon touches this file).
+      # Only honoured when the archive is still reachable, so the next cycle can really run.
+      if [ -e /tmp/teslausb-trigger-archive ]
+      then
+        rm -f /tmp/teslausb-trigger-archive
+        log "Manual restart-transfer requested; starting a new archive cycle."
+        break
+      fi
       sleep 1
   done
 }
@@ -690,6 +698,9 @@ function archive_clips () {
 
   touch /tmp/flag_post_archive  #Set post-archive flag for optional temperature logging
   /root/bin/disconnect-archive.sh
+
+  # A manual restart request that arrived while this cycle was running is stale now.
+  rm -f /tmp/teslausb-trigger-archive
 }
 
 function slowblink () {
@@ -834,6 +845,7 @@ export -f log
 
 echo "==============================================" >> "$LOG_FILE"
 log "Starting archiveloop at $(awk '{print $1}' /proc/uptime) seconds uptime..."
+rm -f /tmp/teslausb-trigger-archive
 
 set_sys_param /proc/sys/vm/dirty_background_bytes DIRTY_BACKGROUND_BYTES 65536
 set_sys_param /proc/sys/vm/dirty_ratio DIRTY_RATIO 80

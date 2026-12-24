@@ -1406,6 +1406,42 @@ class DaemonController:
             finally:
                 os.close(lock_fd)
 
+    # ---- Manual restart transfer (Dashboard "重啟傳輸") ----
+    def archiveloop_running(self):
+        try:
+            rc, out, _ = run_cmd("pgrep -f archiveloop", timeout=5)
+            return rc == 0 and bool(out.strip())
+        except Exception:
+            return False
+
+    def restart_transfer(self):
+        """Ask archiveloop to leave its post-archive wait and start a new archive cycle.
+
+        archiveloop waits in wait_for_archive_to_be_unreachable() after every archive cycle
+        (success or failure) until the archive becomes unreachable (Wi-Fi disconnect).
+        Touching /tmp/teslausb-trigger-archive makes that wait return, and the normal loop then
+        runs wait_for_archive_to_be_reachable -> awake_start (sentry/BLE) -> snapshot -> archive_clips,
+        exactly like a reconnect. Never starts a second rsync while one is running."""
+        trigger = self.cfg.get("archive_trigger_file") or "/tmp/teslausb-trigger-archive"
+        if self.is_upload_active() or self.is_rsync_running():
+            return "failed", {"triggered": False, "error": "uploading", "message": "目前正在傳輸，無需重啟"}
+        if self.get_pause_state().get("paused"):
+            return "failed", {"triggered": False, "error": "paused", "message": "上傳已暫停，請先恢復上傳"}
+        if not self.archiveloop_running():
+            return "failed", {"triggered": False, "error": "archiveloop_not_running", "message": "Pi 的 archiveloop 未執行"}
+        if os.path.exists(trigger):
+            return "acked", {"triggered": True, "already_pending": True}
+        try:
+            with open(trigger, "a"):
+                pass
+        except OSError as e:
+            return "failed", {"triggered": False, "error": "trigger_write_failed", "message": str(e)}
+        # Re-check: if a cycle started meanwhile, archiveloop clears the trigger at the end of the cycle.
+        if self.is_upload_active() or self.is_rsync_running():
+            LOG.info("restart_transfer: archive cycle became active; trigger left for archiveloop to clear")
+        LOG.info("restart_transfer: created %s", trigger)
+        return "acked", {"triggered": True, "trigger": os.path.basename(trigger)}
+
     # ---- Command execution ----
     def execute_command(self, cmd):
         cid = cmd.get("id", "")
@@ -1456,6 +1492,9 @@ class DaemonController:
                     "deleted": key in res.get("completed", []),
                     "flush": res,
                 }
+
+            if ctype == "restart_transfer":
+                return self.restart_transfer()
 
             if ctype == "sync_chime":
                 chime_cmd = self.cfg["chime_cmd"]
