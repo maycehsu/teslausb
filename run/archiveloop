@@ -510,6 +510,14 @@ function archive_teslacam_clips () {
   # apply custom removals/additions
   filterfile "${sentrylist}"
 
+  # On-demand RecentClips upload queue (/mutable/recent_upload_queue.json): stage queued clips in the
+  # overlay as RecentClips/RecentPick_<range>/ and add them to the same pending list, so they go through
+  # the same plan / rsync (--partial resume) / progress reporting as SavedClips and SentryClips.
+  if [ -f /root/bin/teslausb-daemon/recent_upload.py ]
+  then
+    python3 /root/bin/teslausb-daemon/recent_upload.py prepare "$overlaymerged" "${sentrylist}" 2>> "$LOG_FILE" || true
+  fi
+
   local -r sentry_count=$(grep -c -v TeslaTrackMode "$sentrylist")
   local -r trackmode_count=$(grep -c TeslaTrackMode "$sentrylist")
   local -r ignore_count=$(wc -l < "$ignorelist")
@@ -608,6 +616,12 @@ function archive_teslacam_clips () {
         echo "$line" >> "${sentrylist_archived}"
       fi
     done < ${sentrylist}
+
+    # Mark queued RecentClips that rsync transferred (staged link removed) as done in the queue.
+    if [ -f /root/bin/teslausb-daemon/recent_upload.py ]
+    then
+      python3 /root/bin/teslausb-daemon/recent_upload.py finalize "$overlaymerged" "${sentrylist}" 2>> "$LOG_FILE" || true
+    fi
 
     # copy the list of archived files back to /mutable if it has changed
     if ! diff -q -N "${sentrylist_archived}" "${sentrylist_previously_archived}" > /dev/null

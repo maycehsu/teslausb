@@ -26,6 +26,12 @@ import urllib.request
 import uuid
 
 DAEMON_VERSION = "1.0.0"
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import recent_upload as RU  # on-demand RecentClips range upload queue
+except ImportError:  # pragma: no cover
+    RU = None
 VALID_CATEGORIES = ("SavedClips", "SentryClips")
 EVENT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
 WIFI_MAX_BYTES = 2 * 1024 * 1024
@@ -1442,6 +1448,63 @@ class DaemonController:
         LOG.info("restart_transfer: created %s", trigger)
         return "acked", {"triggered": True, "trigger": os.path.basename(trigger)}
 
+    # ---- On-demand RecentClips range upload ----
+    def recent_available(self):
+        return RU is not None
+
+    def recent_maybe_trigger(self):
+        """When queued RecentClips are waiting and archiveloop is idle (waiting after a cycle), ask it to
+        run a new archive cycle via the manual restart trigger. Throttled; never while uploading/paused."""
+        if RU is None:
+            return False
+        try:
+            if not RU.has_pending():
+                return False
+            now = time.time()
+            if now - getattr(self, "_recent_last_trigger", 0.0) < 120.0:
+                return False
+            st, _ = self.restart_transfer()
+            if st == "acked":
+                self._recent_last_trigger = now
+                LOG.info("recent upload queue: requested an archive cycle")
+                return True
+        except Exception as e:
+            LOG.debug("recent trigger check failed: %s", e)
+        return False
+
+    def recent_command(self, ctype, payload):
+        if RU is None:
+            return "failed", {"error": "recent_upload module not installed"}
+        # The link farm path is configurable; keep the helper in sync with this daemon's config.
+        if self.cfg.get("teslacam_link_dir"):
+            os.environ.setdefault("TESLACAM_LINK_DIR", self.cfg["teslacam_link_dir"])
+        if ctype == "recent_scan":
+            res = RU.scan()
+            return "acked", {"scan": res, "queue": RU.queue_summary(check_sources=True)}
+        if ctype == "recent_status":
+            return "acked", {"queue": RU.queue_summary(check_sources=True), "scan": RU.latest_scan()}
+        if ctype == "recent_enqueue":
+            try:
+                item = RU.enqueue(payload.get("start"), payload.get("end"))
+            except ValueError as e:
+                return "failed", {"error": str(e), "queue": RU.queue_summary()}
+            triggered = False
+            if not (self.is_upload_active() or self.is_rsync_running()):
+                st, _ = self.restart_transfer()
+                triggered = st == "acked"
+                if triggered:
+                    self._recent_last_trigger = time.time()
+            return "acked", {"queued": item.get("id"), "folder": item.get("folder"),
+                              "files": len(item.get("files") or []), "triggered": triggered,
+                              "queue": RU.queue_summary()}
+        if ctype == "recent_cancel":
+            try:
+                item = RU.cancel(payload.get("id"))
+            except ValueError as e:
+                return "failed", {"error": str(e), "queue": RU.queue_summary()}
+            return "acked", {"cancelled": item.get("id"), "queue": RU.queue_summary()}
+        return "failed", {"error": "unsupported command type: %s" % ctype}
+
     # ---- Command execution ----
     def execute_command(self, cmd):
         cid = cmd.get("id", "")
@@ -1495,6 +1558,9 @@ class DaemonController:
 
             if ctype == "restart_transfer":
                 return self.restart_transfer()
+
+            if ctype in ("recent_scan", "recent_enqueue", "recent_cancel", "recent_status"):
+                return self.recent_command(ctype, payload)
 
             if ctype == "sync_chime":
                 chime_cmd = self.cfg["chime_cmd"]
@@ -2547,6 +2613,17 @@ class DaemonController:
             body.update(self.wifi_aps.report())
         except Exception as e:
             LOG.debug("wifi ap report failed: %s", type(e).__name__)
+        if RU is not None:
+            try:
+                qs = RU.queue_summary()
+                body["recent_queue"] = dict(active=qs["active"], pending_files=qs["pending_files"],
+                                           pending_bytes=qs["pending_bytes"],
+                                           items=[dict((k, it.get(k)) for k in (
+                                               "id", "status", "done", "pending", "expired", "total",
+                                               "bytes_done", "bytes_pending", "finished_at"))
+                                                  for it in qs["items"][:30]])
+            except Exception as e:
+                LOG.debug("recent queue heartbeat failed: %s", e)
         if ts_sample and ts_sample.get("available"):
             body["tailscale_online"] = ts_sample.get("online")
             body["tailscale_state"] = ts_sample.get("state")
@@ -2633,6 +2710,7 @@ class DaemonController:
                     LOG.debug("Heartbeat failed: %s", e)
             self.evaluate_connectivity(sample, ts_sample, nas_up, nas_error=nas_err, scan_result=scan_res)
             self.record_wifi_sample(sample, nas_up)
+            self.recent_maybe_trigger()
             if nas_up:
                 self.push_wifi_log()
                 self.push_connectivity_events()

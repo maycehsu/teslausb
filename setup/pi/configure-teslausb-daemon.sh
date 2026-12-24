@@ -78,6 +78,8 @@ function install_src_file () {
 
 # 1. Install daemon.py into /root/bin/teslausb-daemon/daemon.py (matches teslausb-daemon.service)
 install_src_file "run/teslausb-daemon/daemon.py" "${DAEMON_DIR}" 755
+# RecentClips on-demand upload queue helper (also called by archiveloop as prepare/finalize)
+install_src_file "run/teslausb-daemon/recent_upload.py" "${DAEMON_DIR}" 755
 
 # 2. Install all 6 archiveloop hooks into /root/bin/
 for hook in connect-archive.sh archive-filter archive-clips.sh plan.sh disconnect-archive.sh push-message-hook.sh report-pending.sh

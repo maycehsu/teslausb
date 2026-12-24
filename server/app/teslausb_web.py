@@ -47,6 +47,7 @@ import live as LV
 import control as CTRL
 import api_v1 as API1
 import ui_shell as UI
+import recent_upload as RU
 import conn_sessions as CS
 import wifi_summary as WS
 
@@ -1851,7 +1852,13 @@ class H(BaseHTTPRequestHandler):
         elif path == "/icon-512.png":
             self._send_bytes(200, UI.icon_png(512), "image/png")
         elif path == "/cam":
-            self._send(200, CV.cam_page(CSS, esc, CAM.CAM_ROOT), "text/html; charset=utf-8")
+            doc = CV.cam_page(CSS, esc, CAM.CAM_ROOT)
+            doc = doc.replace("<div id='camapp'></div>", RU.entry_card_html() + "<div id='camapp'></div>", 1)
+            self._send(200, doc, "text/html; charset=utf-8")
+        elif path in ("/cam/recent", "/cam/recent/"):
+            self._send(200, RU.recent_page(CSS), "text/html; charset=utf-8")
+        elif path == "/web/recent/state":
+            self._json(200, self.server.control.recent_state()); return
         elif path == "/api/cam/events":
             ok = os.path.isdir(CAM.CAM_ROOT)
             self._json(200, dict(root=CAM.CAM_ROOT, events=CAM.list_events() if ok else [], error=None if ok else "找不到影片資料夾 %s" % CAM.CAM_ROOT))
@@ -2044,6 +2051,14 @@ class H(BaseHTTPRequestHandler):
             API1.handle_api_v1(self, "POST", path, q); return
         if path.startswith("/web/control/"):
             self._handle_web_control_post(path); return
+        if path.startswith("/web/recent/"):
+            if not self._same_origin_ui_ok():
+                self._json(403, dict(error="forbidden")); return
+            body, err = API1._read_json_body(self, 8192)
+            if err:
+                self._json(400, dict(error=err)); return
+            code, payload = RU.api(self, "POST", path[len("/web/recent/"):], body)
+            self._json(code, payload); return
         if path == "/api/cam/export":
             self._cam_export(); return
         if path in ("/api/manage/preview", "/api/manage/do"):
@@ -4190,6 +4205,7 @@ def overview_html(data, days, n, ctrl=None):
         short("/diagnostics", "green", "pulse", "連線診斷", _diag_hint(ctrl)),
         short("/diagnostics", "orange", "sync", "最近一次同步", ls),
         short("/settings", "grey", "gear", "系統設定", ("上傳已暫停" if paused else "上傳控制 · 鎖車音效 · 儲存空間"))))
+    h.append(RU.entry_card_html())
     return "".join(h)
 
 

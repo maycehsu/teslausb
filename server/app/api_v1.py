@@ -12,6 +12,7 @@ import config as CFG
 import control as CTRL
 import conn_sessions as CS
 import manage as MG
+import recent_upload as RU
 
 PLAN_SEG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9 _.+()@,=-]{0,200}$")
 WIFI_LINE_RE = re.compile(
@@ -609,6 +610,21 @@ def handle_api_v1(handler, method, raw_path, qs):
         return True
 
     # ---- Commands ----
+    if sub == "recent/state" and method == "GET":
+        handler._json(200, ctrl.recent_state())
+        return True
+    if sub.startswith("recent/") and sub != "recent/state":
+        action = sub[len("recent/"):]
+        body = {}
+        if method == "POST":
+            body, err = _read_json_body(handler, 8192)
+            if err:
+                handler._json(400, dict(error=err))
+                return True
+        code, payload = RU.api(handler, method, action, body)
+        handler._json(code, payload)
+        return True
+
     if sub == "commands":
         if method == "GET":
             status_f = qs.get("status")
@@ -850,7 +866,7 @@ def handle_api_v1(handler, method, raw_path, qs):
         return True
 
     if sub == "daemon/ack" and method == "POST":
-        body, err = _read_json_body(handler, 32768)
+        body, err = _read_json_body(handler, 1048576)
         if err:
             handler._json(400, dict(error=err))
             return True

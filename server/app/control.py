@@ -24,6 +24,10 @@ VALID_COMMAND_TYPES = (
     "delete_event",
     "sync_chime",
     "restart_transfer",
+    "recent_scan",
+    "recent_enqueue",
+    "recent_cancel",
+    "recent_status",
     "custom",
 )
 VALID_CATEGORIES = ("SentryClips", "SavedClips", "RecentClips")
@@ -281,6 +285,9 @@ class ControlStore:
             ):
                 if k in data and data[k] is not None:
                     cur[k] = data[k]
+            rq = data.get("recent_queue")
+            if isinstance(rq, dict):
+                self._kv_set("recent_progress", dict(rq, received_at=now))
             # Accept "ssid" alias
             if "ssid" in data and data["ssid"] is not None:
                 cur["current_ssid"] = data["ssid"]
@@ -463,6 +470,81 @@ class ControlStore:
             self._bump()
             return 200, dict(ok=True, duplicate=False, command=cmd, message="已送出重啟傳輸指令…")
 
+    # ---- On-demand RecentClips range upload (Pi keeps the durable queue on /mutable) ----
+    RECENT_TYPES = ("recent_scan", "recent_enqueue", "recent_cancel", "recent_status")
+
+    def _recent_store_result_locked(self, ctype, status, result, now):
+        if not isinstance(result, dict):
+            return
+        if isinstance(result.get("scan"), dict):
+            self._kv_set("recent_scan", dict(result["scan"], received_at=now))
+        if isinstance(result.get("queue"), dict):
+            self._kv_set("recent_queue", dict(result["queue"], received_at=now, source="command"))
+        if ctype == "recent_scan":
+            self._kv_set("recent_scan_done", dict(at=now, status=status))
+
+    def recent_state(self):
+        """Latest scan + queue as reported by the Pi, plus the latest command of each recent_* type."""
+        with self._lock:
+            scan = self._kv_get("recent_scan")
+            queue = self._kv_get("recent_queue")
+            prog = self._kv_get("recent_progress")
+            cmds = {}
+            for t in self.RECENT_TYPES:
+                row = self._conn.execute(
+                    "SELECT * FROM commands WHERE type=? ORDER BY created_at DESC LIMIT 1", (t,)).fetchone()
+                c = self._row_to_cmd(row)
+                if c is not None:
+                    c = dict((k, c.get(k)) for k in ("id", "type", "status", "created_at", "completed_at", "payload"))
+                    res = self._row_to_cmd(row).get("result")
+                    if isinstance(res, dict) and res.get("error"):
+                        c["error"] = str(res.get("error"))[:200]
+                    if isinstance(res, dict) and "triggered" in res:
+                        c["triggered"] = bool(res.get("triggered"))
+                cmds[t] = c
+            ds = self.get_daemon_status()
+        if isinstance(queue, dict) and isinstance(prog, dict) and (prog.get("received_at") or 0) > (queue.get("received_at") or 0):
+            by_id = dict((it.get("id"), it) for it in prog.get("items") or [] if isinstance(it, dict))
+            items = []
+            for it in queue.get("items") or []:
+                it = dict(it)
+                p = by_id.get(it.get("id"))
+                if p:
+                    for k in ("status", "done", "pending", "expired", "total", "bytes_done", "bytes_pending", "finished_at"):
+                        if p.get(k) is not None:
+                            it[k] = p[k]
+                items.append(it)
+            queue = dict(queue, items=items, active=prog.get("active", queue.get("active")),
+                         pending_files=prog.get("pending_files", queue.get("pending_files")),
+                         pending_bytes=prog.get("pending_bytes", queue.get("pending_bytes")),
+                         received_at=prog.get("received_at"))
+        return dict(scan=scan, queue=queue, commands=cmds, connected=bool(ds.get("connected")),
+                    upload_state=ds.get("upload_state"), paused=bool(self.get_pause().get("paused")), t=time.time())
+
+    def recent_request(self, ctype, payload=None, updated_by="web-ui"):
+        """Queue a recent_* command. Returns (http_status, payload)."""
+        if ctype not in self.RECENT_TYPES:
+            return 400, dict(ok=False, error="invalid recent command")
+        payload = dict(payload or {})
+        payload["requested_by"] = str(updated_by or "web-ui")[:64]
+        with self._lock:
+            ds = self.get_daemon_status()
+            if not ds.get("connected"):
+                return 409, dict(ok=False, error="offline", message="Pi 目前離線，請等車輛回到 Wi-Fi 範圍後再試")
+            if ctype in ("recent_scan", "recent_status"):
+                rows = self._conn.execute(
+                    "SELECT * FROM commands WHERE type=? AND status IN ('queued', 'dispatched') ORDER BY created_at ASC",
+                    (ctype,)).fetchall()
+                if rows:
+                    return 200, dict(ok=True, duplicate=True, command=self._row_to_cmd(rows[0]),
+                                     message="已送出，等待 Pi 回應…")
+            cmd = self._insert_command(ctype, payload)
+            self._conn.commit()
+            self._bump()
+        msg = {"recent_scan": "已要求 Pi 掃描循環錄影…", "recent_enqueue": "已送出上傳請求…",
+               "recent_cancel": "已送出取消請求…", "recent_status": "已要求 Pi 回報佇列…"}[ctype]
+        return 200, dict(ok=True, duplicate=False, command=cmd, message=msg)
+
     def list_commands(self, status=None, limit=50):
         limit = max(1, min(200, int(limit)))
         with self._lock:
@@ -511,6 +593,8 @@ class ControlStore:
                 "UPDATE commands SET status=?, completed_at=?, result=? WHERE id=?",
                 (status, now, json.dumps(result, ensure_ascii=False) if result is not None else None, command_id),
             )
+            if row["type"] in self.RECENT_TYPES:
+                self._recent_store_result_locked(row["type"], status, result, now)
             self._conn.commit()
             self._bump()
             return self.get_command(command_id)
