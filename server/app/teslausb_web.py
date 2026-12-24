@@ -3729,10 +3729,6 @@ def _diag_state_html(data, ctrl):
     h.append("</div>")
     return "".join(h)
 
-if __name__ == "__main__":
-    main()
-
-
 
 # ---- Wi-Fi AP settings card ----
 def _wifi_sync_badge(st):
@@ -3895,4 +3891,8 @@ function wifiDelete(btn){
 }
 document.addEventListener('DOMContentLoaded', function(){ if(document.getElementById('wifi-list')){ wifiRefresh(); setInterval(wifiRefresh, 15000); } });
 """
+
+
+if __name__ == "__main__":
+    main()
 
