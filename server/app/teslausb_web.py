@@ -3671,6 +3671,84 @@ def duration_pills_txt(s):
     return w + " · " + t
 
 
+def _card_files_txt(s):
+    """Card face 「傳輸檔案數」: 'X / Y 檔' when the Pi reported its upload plan, else 'X 檔'."""
+    tr = s.get("transfer") or {}
+    files = int(tr.get("files") or 0)
+    total = tr.get("planned_files")
+    if total is not None and int(total) > 0:
+        total = int(total)
+        done = int(tr["planned_done_files"]) if tr.get("planned_done_files") is not None else files
+        if s.get("ongoing") and files > done:
+            done = files
+        done = max(0, min(done, total))
+        if files == 0 and done == 0 and not s.get("ongoing") and s.get("transfer_span_state") in (None, "none"):
+            return "0 檔"
+        return "%d / %d 檔" % (done, total)
+    return "%d 檔" % files
+
+
+def _card_completion_txt(s):
+    """Card face 「完成度」: done / planned files as a percentage when a plan exists; otherwise 100% for a
+    finished successful transfer, 0% when a transfer started but nothing arrived, '—' when unknown / nothing to send."""
+    tr = s.get("transfer") or {}
+    files = int(tr.get("files") or 0)
+    total = tr.get("planned_files")
+    outcome = s.get("outcome") or ""
+    if total is not None and int(total) > 0:
+        total = int(total)
+        done = int(tr["planned_done_files"]) if tr.get("planned_done_files") is not None else files
+        if s.get("ongoing") and files > done:
+            done = files
+        done = max(0, min(done, total))
+        if files == 0 and done == 0 and not s.get("ongoing") and s.get("transfer_span_state") in (None, "none"):
+            return "—"
+        pct = int(done * 100 // total)
+        if done < total and pct == 100:
+            pct = 99
+        return "%d%%" % pct
+    if total is not None and int(total) == 0:
+        return "100%" if not s.get("ongoing") else "—"
+    if files > 0:
+        if outcome == "success":
+            return "100%"
+        if s.get("ongoing"):
+            return "傳輸中"
+        return "—"
+    if s.get("ongoing"):
+        return "—"
+    if is_no_pending_session(s) or (tr.get("summary") == "無檔案待傳"):
+        return "—"
+    if s.get("transfer_start_ts") and s.get("transfer_span_state") not in (None, "none"):
+        return "0%"
+    return "—"
+
+
+def _card_speed_txt(s):
+    """Card face 「傳輸速率」: average speed of this session's transfer, '—' when nothing was transferred."""
+    tr = s.get("transfer") or {}
+    if int(tr.get("bytes") or 0) <= 0:
+        return "—"
+    if tr.get("avg_bps"):
+        return _speed_txt(tr.get("avg_bps"))
+    smp = session_speed_sample(s)
+    return _speed_txt(smp["bps"]) if smp else "—"
+
+
+def _card_metrics_html(s):
+    tone = ""
+    comp = _card_completion_txt(s)
+    if s.get("outcome") == "failed" and comp not in ("—", "100%"):
+        tone = " bad"
+    elif comp == "100%":
+        tone = " ok"
+    cells = ((_card_files_txt(s), "傳輸檔案", ""), (comp, "完成度", tone), (_card_speed_txt(s), "傳輸速率", ""))
+    return "<div class='sc-metrics'>%s</div>" % "".join(
+        "<div class='sm-cell'><div class='sm-v%s'>%s</div><div class='sm-l'>%s</div></div>" % (t, esc(v), lab)
+        for v, lab, t in cells)
+
+
+
 def session_cards_html(sessions):
     if not sessions:
         return "<div class='panel muted' style='padding:16px'>尚無連線階段</div>"
@@ -3761,33 +3839,24 @@ def session_cards_html(sessions):
                 ("<div class='d'>%s</div>" % esc(_redact_ips(" · ".join(det)))) if det else ""))
         d.append("<details class='dv-raw'><summary>詳細時間軸與原始紀錄（%d）</summary><div class='sc-tl'>%s</div></details>" % (
             len(tl), "".join(tl) or "<div class='muted'>無事件</div>"))
-        sub = _full_range(s) + " · " + _dur_zh(s.get("duration_sec"))
+        # card subtitle: time range (+ Tailscale path); the duration is on the timeline bar, so the line is not cut off
+        sub = _full_range(s)
         if s.get("ts_path_label"):
             sub += " · " + s["ts_path_label"]
-        wifi_txt = ssid or "Wi-Fi"
-        if ssid and rssi is not None:
-            wifi_txt += " · %d dBm" % int(rssi)
         fail_line = _session_bar(s, max_dur)
-        fail_txt = ""
-        if failed:
-            fail_txt = "<div class='rc-line rc-fail %s'><span>%s</span></div>" % (
-                "warn" if kind == "warn" else "bad",
-                esc("%s：%s" % (s.get("failed_stage_label") or "失敗", _redact_ips(s.get("failure_reason") or "原因未記錄"))))
         cards.append(
             "<div class='scard%s' role='button' tabindex='0' data-detail='session' data-dv-title='連線詳情' data-rec='s' data-ts='%d' data-bad='%s'"
             " data-outcome='%s' data-files='%d' data-bytes='%d' data-empty='%s'>"
             "<div class='rc-top'><span class='ib %s'>%s</span><div class='rc-h'><div class='rc-title'>%s</div><div class='rc-sub'>%s</div></div>"
             "<span class='rc-time'>%s</span></div>"
             "%s"
-            "<div class='rc-stats'><span>%s%s</span><span>%s%s</span><span>%s%s</span></div>"
+            "%s"
             "<template class='dtpl'>%s</template></div>" % (
                 " live" if s.get("ongoing") else "", int(s["start_ts"]), bad, esc(outcome), files, nbytes,
                 "1" if is_no_pending_session(s) else "0",
                 tone, _isvg(GI[ic]), esc(title), esc(sub), esc(_md_hm(s["start_ts"])),
-                fail_line + fail_txt,
-                _isvg(GI["wifi"]), esc(wifi_txt),
-                _isvg(GI["files"]), esc(_session_files_txt(s)),
-                _isvg(GI["clock"]), esc(duration_pills_txt(s) or _dur_zh(s.get("duration_sec"))),
+                fail_line,
+                _card_metrics_html(s),
                 "".join(d)))
     return "<div id='connlog-panel'>" + fold_older(cards, "scards") + "</div>"
 
@@ -4102,9 +4171,9 @@ def diagnostics_html(data, ctrl, level="basic"):
         conn_n = sum(1 for e in wentries if e["kind"] == "connected")
         h.append(
             "<div class='sumcard'><div class='segp' role='tablist'>"
-            "<button type='button' data-filter='today'>今天</button>"
+            "<button type='button' class='on' data-filter='today'>今天</button>"
             "<button type='button' data-filter='week'>近 7 日</button>"
-            "<button type='button' class='on' data-filter='all'>全部</button></div>"
+            "<button type='button' data-filter='all'>全部</button></div>"
             "<div class='mgrid'>"
             "<div><div class='mv' data-metric='sessions'>%d</div><div class='ml'>連線階段</div></div>"
             "<div><div class='mv' data-metric='ok'>%d</div><div class='ml'>正常結束</div></div>"
@@ -4509,7 +4578,7 @@ def is_no_pending_session(s):
 
 def connlog_head_html():
     return ("<div class='sect connlog-head'><h2>連線階段紀錄</h2>"
-            "<button type='button' class='hide-empty-chip' id='hide-empty' aria-pressed='false'>隱藏無待傳</button></div>"
+            "<button type='button' class='hide-empty-chip on' id='hide-empty' aria-pressed='true'>隱藏無待傳</button></div>"
             "<div class='connlog-count muted' id='connlog-count' hidden></div>"
             "<div class='panel muted connlog-none' id='connlog-none' style='padding:16px' hidden>此期間的紀錄都是無檔案待傳，已全部隱藏</div>")
 
@@ -4530,6 +4599,13 @@ SPEED_STATS_CSS = """
 .hide-empty-chip{border:1px solid var(--line);background:var(--panel);color:var(--txt);font:inherit;font-size:13px;font-weight:600;border-radius:999px;padding:5px 12px;min-height:30px;cursor:pointer;touch-action:manipulation;white-space:nowrap}
 .hide-empty-chip.on{background:var(--accent,#007AFF);border-color:transparent;color:#fff}
 .connlog-count{font-size:12.5px;margin:-4px 4px 8px}
+.sc-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
+.sc-metrics .sm-cell{min-width:0;text-align:center;padding:2px 2px}
+.sc-metrics .sm-v{font-size:16px;font-weight:700;letter-spacing:-.2px;font-variant-numeric:tabular-nums;white-space:nowrap;color:var(--txt)}
+.sc-metrics .sm-v.ok{color:#248A3D}.sc-metrics .sm-v.bad{color:#D70015}
+.sc-metrics .sm-l{font-size:11.5px;color:var(--mut);margin-top:2px;white-space:nowrap}
+@media (max-width:340px){.sc-metrics .sm-v{font-size:14.5px}}
+.scard .rc-sub{white-space:normal;overflow:visible;text-overflow:clip}
 .hidden-e{display:none!important}
 """
 
@@ -4537,8 +4613,8 @@ SPEED_STATS_JS = """(function(){
 var KEY='diag.hideEmpty';
 var chip=document.getElementById('hide-empty');
 if(!chip) return;
-var hide=false, range='all';
-try{ hide=localStorage.getItem(KEY)==='1'; }catch(e){}
+var hide=true, range='today';
+try{ var sv=localStorage.getItem(KEY); if(sv==='0') hide=false; else if(sv==='1') hide=true; }catch(e){}
 try{ var q=new URLSearchParams(location.search); if(q.has('hide_empty')) hide=q.get('hide_empty')!=='0'; }catch(e){}
 var on=document.querySelector('.segp [data-filter].on'); if(on) range=on.getAttribute('data-filter')||'all';
 function inRange(ts){

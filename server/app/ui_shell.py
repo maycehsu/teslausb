@@ -296,6 +296,8 @@ function applyFilter(f){
  document.querySelectorAll('.more-fold').forEach(function(d){ if(f!=='all')d.open=true; });
 }
 document.addEventListener('click',function(ev){var t=ev.target.closest&&ev.target.closest('[data-filter]'); if(t)applyFilter(t.getAttribute('data-filter'))});
+/* /diagnostics opens on 今天 */
+if(document.querySelector(".segp [data-filter='today']")){applyFilter('today');}
 })();</script>"""
 
 
