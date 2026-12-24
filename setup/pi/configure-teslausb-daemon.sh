@@ -1,5 +1,5 @@
 #!/bin/bash -eu
-# Install and configure run/teslausb-daemon/ and its 6 archiveloop hooks.
+# Install and configure run/teslausb-daemon/ and its archiveloop hooks.
 # Read-only rootfs safe: persistent state & daemon.env live under /mutable/teslausb-daemon.
 
 ROOT="${TESLAUSB_ROOT:-}"
@@ -80,7 +80,7 @@ function install_src_file () {
 install_src_file "run/teslausb-daemon/daemon.py" "${DAEMON_DIR}" 755
 
 # 2. Install all 6 archiveloop hooks into /root/bin/
-for hook in connect-archive.sh archive-filter archive-clips.sh plan.sh disconnect-archive.sh push-message-hook.sh
+for hook in connect-archive.sh archive-filter archive-clips.sh plan.sh disconnect-archive.sh push-message-hook.sh report-pending.sh
 do
   install_src_file "run/teslausb-daemon/hooks/${hook}" "${BIN_DIR}" 755
 done

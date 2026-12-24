@@ -307,7 +307,9 @@ def build(src_obj, days, ctrl=None):
                 ts_on = False
                 ts_last = ds.get("last_seen")
     return dict(live=live, sessions=ss, daily=daily, marks=marks, online=ts_on, last_seen=ts_last, ts_meta=ts_meta,
-                error=raw["error"], origin=raw["origin"], generated=int(time.time()), wifi=WF.parse(raw.get("wifi", "")))
+                error=raw["error"], origin=raw["origin"], generated=int(time.time()), wifi=WF.parse(raw.get("wifi", "")),
+                # every upload plan the Pi pushed (incl. explicit empty plans = "0 pending files")
+                plans_all=parse_plans(raw.get("plans")))
 
 
 def parse_events(text, logs, active=None, partial=0, log_mtimes=None, partial_mtime=None, pi_online=None, live=None):
@@ -3080,7 +3082,7 @@ def session_cards_html(sessions):
         tl = []
         for e in s.get("events") or []:
             step = e.get("step") or ""
-            cls = "bad" if step in ("error", "rsync_fail") or step.endswith("_disconnected") else ("warn" if step in ("pi_sleep", "power_off") else "")
+            cls = "bad" if step in ("error", "rsync_fail", "sentry_on_fail", "sentry_off_fail") or step.endswith("_disconnected") else ("warn" if step in ("pi_sleep", "power_off", "sentry_on_skip", "sentry_off_skip") else ("sentry" if step in ("sentry_on", "sentry_off") else ""))
             det = []
             if e.get("error"):
                 det.append(str(e["error"]))
@@ -3442,7 +3444,7 @@ def session_cards_html(sessions):
         tl = []
         for e in s.get("events") or []:
             step = e.get("step") or ""
-            cls = "bad" if step in ("error", "rsync_fail") or step.endswith("_disconnected") else ("warn" if step in ("pi_sleep", "power_off") else "")
+            cls = "bad" if step in ("error", "rsync_fail", "sentry_on_fail", "sentry_off_fail") or step.endswith("_disconnected") else ("warn" if step in ("pi_sleep", "power_off", "sentry_on_skip", "sentry_off_skip") else ("sentry" if step in ("sentry_on", "sentry_off") else ""))
             det = []
             if e.get("error"):
                 det.append(str(e["error"]))
@@ -3675,6 +3677,8 @@ def _card_files_txt(s):
     """Card face 「傳輸檔案數」: 'X / Y 檔' when the Pi reported its upload plan, else 'X 檔'."""
     tr = s.get("transfer") or {}
     files = int(tr.get("files") or 0)
+    if files == 0 and s.get("pending_reported") and int(s.get("pending_reported_files") or 0) == 0:
+        return "0 檔"
     total = tr.get("planned_files")
     if total is not None and int(total) > 0:
         total = int(total)
@@ -3695,6 +3699,9 @@ def _card_completion_txt(s):
     files = int(tr.get("files") or 0)
     total = tr.get("planned_files")
     outcome = s.get("outcome") or ""
+    if files == 0 and s.get("pending_reported") and int(s.get("pending_reported_files") or 0) == 0 \
+            and s.get("outcome") != "failed":
+        return "無待傳"
     if total is not None and int(total) > 0:
         total = int(total)
         done = int(tr["planned_done_files"]) if tr.get("planned_done_files") is not None else files
@@ -3795,6 +3802,14 @@ def session_cards_html(sessions):
             wsz += " · %d dBm" % int(rssi)
         d.append(_info_row("wifi", "blue" if ssid else "grey", "Wi-Fi", wsz))
         d.append(_info_row("files", "green" if tstate == "files" else "grey", "傳輸", _session_files_txt(s)))
+        if s.get("pending_reported"):
+            pn = int(s.get("pending_reported_files") or 0)
+            ptxt = ("0 檔（Pi 已檢查，無待傳檔案）" if pn == 0 else "%d 檔待傳" % pn)
+            if s.get("pending_reported_at"):
+                ptxt += " · %s 回報" % _hms(s["pending_reported_at"])
+            d.append(_info_row("files", "green", "待傳清單", ptxt, "ok"))
+        elif s.get("pending_reported") is False:
+            d.append(_info_row("files", "grey", "待傳清單", "Pi 尚未回報待傳清單", "off"))
         if s.get("pending_reason"):
             d.append(_info_row("alert", "orange", "中斷原因", "尚未確認：Server 看到傳輸開始後連線中斷，等 Pi 下次連線上傳紀錄後更新", "warn"))
         if s.get("ts_path_label"):
@@ -3823,7 +3838,7 @@ def session_cards_html(sessions):
         tl = []
         for e in s.get("events") or []:
             step = e.get("step") or ""
-            cls = "bad" if step in ("error", "rsync_fail") or step.endswith("_disconnected") else ("warn" if step in ("pi_sleep", "power_off") else "")
+            cls = "bad" if step in ("error", "rsync_fail", "sentry_on_fail", "sentry_off_fail") or step.endswith("_disconnected") else ("warn" if step in ("pi_sleep", "power_off", "sentry_on_skip", "sentry_off_skip") else ("sentry" if step in ("sentry_on", "sentry_off") else ""))
             det = []
             if e.get("error"):
                 det.append(str(e["error"]))
@@ -3837,6 +3852,21 @@ def session_cards_html(sessions):
             tl.append("<div class='sc-ev %s'><span class='t'>%s</span><div><div class='l'>%s</div>%s</div></div>" % (
                 cls, esc(time.strftime("%H:%M:%S", time.localtime(e["ts"] or 0))), esc(lab),
                 ("<div class='d'>%s</div>" % esc(_redact_ips(" · ".join(det)))) if det else ""))
+        sentry_evs = [e for e in (s.get("events") or []) if str(e.get("step") or "").startswith("sentry_")]
+        if sentry_evs:
+            d.append("<div class='dv-sec'>哨兵模式</div><div class='dv-card sentry-card'>")
+            for e in sentry_evs:
+                stp = str(e.get("step") or "")
+                lab = {"sentry_on": "開啟哨兵", "sentry_off": "關閉哨兵", "sentry_on_fail": "開啟哨兵失敗",
+                       "sentry_off_fail": "關閉哨兵失敗", "sentry_on_skip": "未開啟哨兵", "sentry_off_skip": "未關閉哨兵"}.get(stp, stp)
+                tone = "red" if stp.endswith("_fail") else ("grey" if stp.endswith("_skip") else "green")
+                vcls = "bad" if stp.endswith("_fail") else ("off" if stp.endswith("_skip") else "ok")
+                val = _hms(e.get("ts"))
+                det = str(e.get("detail") or "")
+                if "：" in det:
+                    val += " · " + det.split("：", 1)[1]
+                d.append(_info_row("pulse" if stp == "sentry_on" else "clock", tone, lab, val, vcls))
+            d.append("</div>")
         d.append("<details class='dv-raw'><summary>詳細時間軸與原始紀錄（%d）</summary><div class='sc-tl'>%s</div></details>" % (
             len(tl), "".join(tl) or "<div class='muted'>無事件</div>"))
         # card subtitle: time range (+ Tailscale path); the duration is on the timeline bar, so the line is not cut off
@@ -4036,6 +4066,15 @@ def overview_html(data, days, n, ctrl=None):
     else:
         state = "<span class='opill off'><i></i>離線</span>"
         dur = ("最後回報 %s" % ago(last)) if last else ""
+    pend_line = ""
+    if sessions and sessions[0].get("pending_reported"):
+        _pn = int(sessions[0].get("pending_reported_files") or 0)
+        _pt = sessions[0].get("pending_reported_at")
+        pend_line = ("無待傳檔案（已檢查）" if _pn == 0 else "待傳 %d 檔（已取得清單）" % _pn)
+        if _pt:
+            pend_line += " · " + time.strftime("%m/%d %H:%M", time.localtime(_pt))
+    elif sessions and live and sessions[0].get("ongoing") and sessions[0].get("pending_reported") is False:
+        pend_line = "尚未回報待傳清單"
     btn = ""
     if ctrl is not None:
         btn = ("<button type='button' class='pbtn2%s' id='pausebtn' data-paused='%d' onclick='ovTogglePause(this)'>"
@@ -4092,13 +4131,16 @@ def overview_html(data, days, n, ctrl=None):
         "<div class='chips'>%s</div></div>"
         "<div class='hero-mid'><div class='hero-state'>%s<span class='hero-dur'>%s</span></div><div class='hero-acts'>%s</div></div>"
         "%s"
+        "%s"
         "<div class='links3'>%s</div><hr>"
         "<div class='kpi3'>"
         "<div><span class='ki ib blue'>%s</span><div class='kv'>%s</div><div class='kl'>%s</div></div>"
         "<div><span class='ki ib green'>%s</span><div class='kv'>%s</div><div class='kl'>%s</div></div>"
         "<div><span class='ki ib orange'>%s</span><div class='kv'>%s</div><div class='kl'>%s</div></div>"
         "</div></div>" % (
-            "".join(chips), state, esc(dur), btn, rt_msg, "".join(links),
+            "".join(chips), state, esc(dur), btn, rt_msg,
+            ("<div class='hero-pending muted' style='font-size:13px;margin-top:6px'>%s</div>" % esc(pend_line)) if pend_line else "",
+            "".join(links),
             _isvg(GI["disk"]), k1v, esc(k1l),
             _isvg(GI["video"]), k2v, esc(k2l),
             _isvg(GI["wifi"]), k3v, esc(k3l)))

@@ -44,22 +44,28 @@ class IdleWifiDropTest(unittest.TestCase):
     def setUp(self):
         self.t0 = time.time() - 5 * 3600
 
-    def test_wifi_drop_without_transfer_is_not_failure(self):
+    def test_wifi_drop_without_transfer_and_without_plan_stays_failure(self):
+        # Since explicit pending-list reporting: without a plan from the Pi the Server cannot say
+        # "nothing to send", so a failure before the pending list stays a failure with its reason.
         t0 = self.t0
         ss = CS.build_sessions(idle_wifi_drop(t0), [], {}, False, now=t0 + 3600, daemon_status={"connected": False})
         s = ss[0]
+        self.assertEqual(s["outcome"], "failed")
+        self.assertFalse(s.get("wifi_drop_idle"))
+        h = WEB.session_cards_html(ss)
+        self.assertIn("失敗原因", h)
+        self.assertFalse(WEB.is_no_pending_session(s))
+        self.assertIn("data-empty='0'", h)
+
+    def test_wifi_drop_after_explicit_zero_plan_is_not_failure(self):
+        t0 = self.t0
+        plans = [dict(id="p0", received=int(t0 + 10), created=int(t0 + 10), files=[])]
+        ss = CS.build_sessions(idle_wifi_drop(t0), [], {}, False, now=t0 + 3600, daemon_status={"connected": False},
+                               plans=plans)
+        s = ss[0]
         self.assertNotEqual(s["outcome"], "failed")
         self.assertEqual(s["status_title"], "無檔案待傳")
-        self.assertIsNone(s["failed_stage"])
-        self.assertTrue(s.get("wifi_drop_idle"))
-        h = WEB.session_cards_html(ss)
-        self.assertNotIn("Wi-Fi 連線失敗", h)
-        self.assertNotIn("失敗階段", h)
-        self.assertNotIn("失敗原因", h)
-        self.assertIn("data-bad='0'", h)
-        # 隱藏無待傳 hides it like other no-file sessions
         self.assertTrue(WEB.is_no_pending_session(s))
-        self.assertIn("data-empty='1'", h)
 
     def test_wifi_never_connected_stays_failure(self):
         evs = [ev(self.t0, "ssid_scan", ssid="B2-8", rssi_dbm=-80),

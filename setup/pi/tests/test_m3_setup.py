@@ -436,6 +436,7 @@ class TestM3Setup(unittest.TestCase):
                 "plan.sh",
                 "disconnect-archive.sh",
                 "push-message-hook.sh",
+                "report-pending.sh",
             ]
             for h in expected_hooks:
                 hp = root / "root/bin" / h

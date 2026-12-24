@@ -1960,6 +1960,23 @@ class DaemonController:
                                             failed_step="rsync" if step == "rsync_fail" else None,
                                             ts_epoch=ts_epoch)
 
+    # ---- Sentry Mode on/off results recorded by awake_start / awake_stop ----
+    def record_sentry_result(self, action, result, reason=""):
+        action = "off" if str(action).lower() == "off" else "on"
+        result = str(result or "ok").lower()
+        if result not in ("ok", "fail", "skip"):
+            result = "ok"
+        step = "sentry_%s" % action if result == "ok" else "sentry_%s_%s" % (action, result)
+        zh = "開啟" if action == "on" else "關閉"
+        detail = {"ok": "哨兵模式%s" % zh, "fail": "哨兵模式%s失敗" % zh,
+                  "skip": "未%s哨兵模式" % zh}[result]
+        reason = str(reason or "").strip()[:200]
+        if reason:
+            detail += "：" + reason
+        return self.emit_connectivity_event("basic", step, detail=detail,
+                                            error=detail if result == "fail" else None,
+                                            meta={"action": action, "result": result})
+
     # ---- Structured connectivity event ring buffer (offline-safe under STATE_DIR) ----
     def _conn_file_lock(self):
         return _FileLock(self.conn_lock_file, self.state_dir)
@@ -2692,6 +2709,9 @@ def main(argv=None):
     parser.add_argument("--rsync-rc", default=None, help="rsync exit code for --record-rsync")
     parser.add_argument("--rsync-log", default=None, help="rsync output/stderr file for --record-rsync")
     parser.add_argument("--rsync-duration", default=None, help="rsync duration in seconds for --record-rsync")
+    parser.add_argument("--record-sentry", choices=["on", "off"], help="Record a Sentry Mode on/off result into the connectivity log")
+    parser.add_argument("--sentry-result", choices=["ok", "fail", "skip"], default="ok", help="Result for --record-sentry")
+    parser.add_argument("--sentry-reason", default="", help="Short reason for --record-sentry")
     parser.add_argument("--push-wifi", action="store_true", help="Push unsent wifi.log lines to server")
     parser.add_argument("--post-lifecycle", choices=["connect", "disconnect"], help="Post lifecycle event to server")
     parser.add_argument("--post-plan", metavar="JSON_FILE", help="Post plan manifest JSON file to server")
@@ -2706,6 +2726,13 @@ def main(argv=None):
         ctrl.quick_sync(timeout=3.0)
         paused = ctrl.get_pause_state().get("paused", False)
         return 1 if paused else 0
+
+    if args.record_sentry:
+        try:
+            ctrl.record_sentry_result(args.record_sentry, args.sentry_result, args.sentry_reason)
+        except Exception as e:
+            LOG.warning("record-sentry failed: %s", e)
+        return 0
 
     if args.record_rsync:
         text = ""

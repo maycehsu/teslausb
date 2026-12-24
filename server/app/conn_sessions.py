@@ -52,6 +52,12 @@ STEP_ZH = {
     "rsync_ok": "rsync (SSH) 完成",
     "rsync_fail": "rsync (SSH) 失敗",
     "tailscale_path": "Tailscale 路徑",
+    "sentry_on": "哨兵模式開啟",
+    "sentry_off": "哨兵模式關閉",
+    "sentry_on_fail": "哨兵模式開啟失敗",
+    "sentry_off_fail": "哨兵模式關閉失敗",
+    "sentry_on_skip": "未開啟哨兵模式",
+    "sentry_off_skip": "未關閉哨兵模式",
 }
 
 PENDING_TITLE = "連線中斷（原因待確認）"
@@ -117,7 +123,7 @@ def _server_marks(nas_sessions):
 
 def build_sessions(events, nas_sessions=None, marks=None, daemon_connected=None, now=None,
                    gap=GAP_SEC, limit=50, daemon_status=None, server_marks=None,
-                   presence_gaps=None):
+                   presence_gaps=None, plans=None):
     """Return list of session dicts, newest first.
 
     events: connectivity event dicts (any order) with ts_epoch, step, tier, ...
@@ -215,6 +221,9 @@ def build_sessions(events, nas_sessions=None, marks=None, daemon_connected=None,
                 s.setdefault("smarks", []).append((mt, label))
                 break
 
+    sessions = _merge_sentry_continuations(sessions)
+    _attach_reported_plans(sessions, plans, now, gap)
+
     out = []
     n = len(sessions)
     for i, s in enumerate(sessions):
@@ -222,6 +231,8 @@ def build_sessions(events, nas_sessions=None, marks=None, daemon_connected=None,
                               daemon_status))
     _add_durations(sessions, out, daemon_connected, daemon_status, presence_gaps, now)
     _add_stage_spans(sessions, out, now)
+    for sx, res in zip(sessions, out):
+        _apply_pending_report(sx, res)
     out.reverse()
     return out[:limit] if limit else out
 
@@ -751,7 +762,7 @@ def collect(ctrl, data, level="all", limit=50, now=None):
     data = data or {}
     return build_sessions(events, data.get("sessions") or [], data.get("marks") or {}, dc, now=now, limit=limit,
                           daemon_status=ds, server_marks=_server_marks(data.get("sessions")),
-                          presence_gaps=gaps)
+                          presence_gaps=gaps, plans=_plans_from_data(data))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1277,6 +1288,11 @@ def _add_stage_spans(sessions, results, now):
     for s, res in zip(sessions, results):
         _fill_stage_spans(s, res, now)
         if _wifi_drop_idle(s, res):
+            res["_pre_idle"] = {k: res.get(k) for k in ("outcome", "status_title", "status_kind", "failed_stage",
+                                                     "failed_stage_label", "failure_reason")}
+            res["_pre_idle"]["_stages"] = {k: (res[k].get("status") if isinstance(res.get(k), dict) else None)
+                                          for k in ("wifi", "tailscale", "nas")}
+            res["_pre_idle"]["_summary"] = (res.get("transfer") or {}).get("summary")
             res.update({"outcome": "success", "status_title": WIFI_IDLE_TITLE, "status_kind": "ok",
                         "failed_stage": None, "failed_stage_label": None, "failure_reason": None,
                         "wifi_drop_idle": True})
@@ -1322,3 +1338,125 @@ def _fill_stage_spans(s, res, now):
         res["timeline_start_ts"] = axis0
         res["timeline_end_ts"] = axis1
         res["stage_spans"] = spans
+
+
+# ---------------------------------------------------------------------------------------------
+# Explicit pending-file list reported by the Pi (upload plan, pushed before rsync; an empty plan
+# means the Pi scanned and found 0 files to archive). The Server only updates a session's pending
+# info after such a report; a session that failed before reporting keeps its failure.
+# ---------------------------------------------------------------------------------------------
+
+def _plans_from_data(data):
+    """All plans pushed by the Pi: data['plans_all'] (preferred) or plans attached to NAS sessions."""
+    data = data or {}
+    if isinstance(data.get("plans_all"), list):
+        return data["plans_all"]
+    return None
+
+
+def _plan_pending_count(p):
+    """Files in a plan that still need data (kinds N/U); T = timestamp-only, already on the Server."""
+    n = 0
+    for e in p.get("files") or []:
+        try:
+            kind = e[2]
+        except (IndexError, TypeError):
+            continue
+        if kind in ("N", "U"):
+            n += 1
+    return n
+
+
+def _attach_reported_plans(sessions, plans, now, gap):
+    if not plans:
+        return
+    ps = []
+    for p in plans:
+        t = _f(p.get("received"), _f(p.get("created")))
+        if t is not None:
+            ps.append((t, p))
+    ps.sort(key=lambda x: x[0])
+    n = len(sessions)
+    for i, s in enumerate(sessions):
+        lo = s["start"] - 30
+        if i + 1 < n:
+            hi = sessions[i + 1]["start"] - 1
+        else:
+            hi = max(now, s["last"]) + 5
+        s["reported_plans"] = [(t, p) for t, p in ps if lo <= t <= hi]
+
+
+PENDING_UNREPORTED_TITLE = "未回報待傳清單"
+ZERO_PENDING_LIVE_TITLE = "無待傳檔案（已檢查）"
+
+
+def _apply_pending_report(s, res):
+    rp = s.get("reported_plans") or []
+    tr = res.setdefault("transfer", {})
+    pre = res.pop("_pre_idle", None)
+    if not rp:
+        res["pending_reported"] = False
+        # Without an explicit plan the Server cannot confirm "nothing to send".
+        if res.get("wifi_drop_idle"):
+            # restore the failure classification that the idle Wi-Fi drop rule replaced
+            prev = pre
+            if prev:
+                stages = prev.pop("_stages", {})
+                summ = prev.pop("_summary", None)
+                res.update(prev)
+                for k, v in stages.items():
+                    if v is not None and isinstance(res.get(k), dict):
+                        res[k]["status"] = v
+                if summ is not None:
+                    res["transfer"]["summary"] = summ
+            res["wifi_drop_idle"] = False
+        return
+    t, p = rp[-1]
+    cnt = _plan_pending_count(p)
+    res["pending_reported"] = True
+    res["pending_reported_files"] = cnt
+    res["pending_reported_at"] = t
+    res["pending_reports"] = len(rp)
+    if tr.get("planned_files") is None and cnt > 0:
+        tr["planned_files"] = cnt
+    if cnt != 0 or int(tr.get("files") or 0) > 0:
+        return
+    # explicit 0 pending files
+    if res.get("failed_stage") == "rsync":
+        return
+    if res.get("outcome") == "failed":
+        res.update({"outcome": "success", "status_title": "無檔案待傳", "status_kind": "ok",
+                    "failed_stage": None, "failed_stage_label": None, "failure_reason": None})
+    if res.get("ongoing"):
+        if res.get("status_title") == "連線中":
+            res["status_title"] = ZERO_PENDING_LIVE_TITLE
+    elif res.get("outcome") in ("success", "ended"):
+        res.update({"outcome": "success", "status_title": "無檔案待傳", "status_kind": "ok"})
+    if tr.get("summary") in ("未開始", "未傳輸", None, ""):
+        tr["summary"] = "無檔案待傳"
+    tr["state"] = "none"
+
+
+def _merge_sentry_continuations(sessions):
+    """Sentry Mode off can be sent long after the last transfer event while the Pi is still connected.
+    If the previous connection session did not end (no Wi-Fi disconnect / sleep) and the next session
+    starts with a Sentry event, both belong to the same connection."""
+    out = []
+    for s in sessions:
+        evs = sorted(s["events"], key=lambda e: _f(e.get("ts_epoch"), 0))
+        starts_sentry = bool(evs) and str(evs[0].get("step") or "").startswith("sentry_") and not s["nas"]
+        if starts_sentry and out:
+            prev = out[-1]
+            ended = prev.get("closed") or prev.get("boundary") == "sleep" or \
+                any(_disc_kind(e) for e in prev["events"])
+            if not ended:
+                prev["events"].extend(s["events"])
+                prev["nas"].extend(s["nas"])
+                prev["marks"].extend(s.get("marks") or [])
+                for k in ("closed", "boundary", "ended_kind", "ended_at"):
+                    if k in s:
+                        prev[k] = s[k]
+                prev["last"] = max(prev["last"], s["last"])
+                continue
+        out.append(s)
+    return out

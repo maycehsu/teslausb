@@ -5,6 +5,17 @@
 SENTRY_CONF_FILE="${TESLAUSB_SENTRY_CONF:-/mutable/teslausb-sentry.conf}"
 BATTERY_STATE_FILE="${TESLAUSB_BATTERY_STATE:-/mutable/teslausb-battery.state}"
 SENTRY_ENABLED_FLAG="${TESLAUSB_SENTRY_FLAG:-/tmp/teslausb_sentry_enabled_by_transfer}"
+# Report a Sentry Mode on/off result to the Server (via the daemon connectivity log, which the
+# daemon uploads; the Server shows it inside the connection session it happened in). Best effort.
+SENTRY_EVENT_RESULT=""
+SENTRY_EVENT_REASON=""
+function report_sentry_event {
+  # report_sentry_event <on|off> <ok|fail|skip> [reason]
+  local dpy="${DAEMON_PY:-/root/bin/teslausb-daemon/daemon.py}"
+  [ -f "$dpy" ] || return 0
+  python3 "$dpy" --record-sentry "$1" --sentry-result "$2" --sentry-reason "${3:-}" > /dev/null 2>&1 || true
+  return 0
+}
 TESLA_CONTROL_BIN="${TESLA_CONTROL_BIN:-/root/bin/tesla-control}"
 BLE_KEY_FILE="${TESLA_BLE_KEY_FILE:-/root/.ble/key_private.pem}"
 
@@ -299,11 +310,13 @@ else
         if [ "$http_status" != "200" ]
         then
           # Log an error
+          SENTRY_EVENT_RESULT=fail; SENTRY_EVENT_REASON="TeslaFi HTTP $http_status"
           log "TeslaFi: Failed to set Sentry Mode. Check your TESLAFI_API_TOKEN is set correctly. If it is, your car may be offline or asleep."
         else
           # Check if the response is in JSON format
           if ! jq -e . >/dev/null 2>&1 <<<"$response_body"
           then
+            SENTRY_EVENT_RESULT=fail; SENTRY_EVENT_REASON="TeslaFi 回應格式錯誤"
             log "TeslaFi: Failed to set Sentry Mode."
           else
             # Parse JSON and check if "result" is true
@@ -314,8 +327,10 @@ else
 
             if [[ "$result2" = "true" ]]
             then
+              SENTRY_EVENT_RESULT=ok
               log "TeslaFi: Sentry Mode Enabled. Monthly command counter = $commands."
             else
+              SENTRY_EVENT_RESULT=fail; SENTRY_EVENT_REASON="TeslaFi 回應失敗"
               log "TeslaFi: Failed to set Sentry Mode. Response data: $response_body"
             fi
           fi
@@ -340,18 +355,23 @@ else
         if [ "$http_status" != "200" ]
         then
           # Log an error
+          SENTRY_EVENT_RESULT=fail; SENTRY_EVENT_REASON="Tessie HTTP $http_status"
           log "Tessie: Failed to set Sentry Mode. Check your TESSIE_API_TOKEN and TESSIE_VIN are set correctly. If they are, your car may not have a good connection."
         else
           # Check if the response is in JSON format
           if ! jq -e . >/dev/null 2>&1 <<<"$response_body"
           then
+            SENTRY_EVENT_RESULT=fail; SENTRY_EVENT_REASON="Tessie 回應失敗"
             log "Tessie: Failed to set Sentry Mode. Response data: $response_body"
           else
             # Parse JSON and check if "result" is true
             result=$(jq -r '.result' <<<"$response_body")
             if [[ "$result" != "true" ]]
             then
+              SENTRY_EVENT_RESULT=fail; SENTRY_EVENT_REASON="Tessie 回應失敗"
               log "Tessie: Failed to set Sentry Mode. Response data: $response_body"
+            else
+              SENTRY_EVENT_RESULT=ok
             fi
           fi
         fi
@@ -360,8 +380,10 @@ else
       then
         if "$TESLA_CONTROL_BIN" -ble -key-file "$BLE_KEY_FILE" -vin "${TESLA_BLE_VIN^^}" sentry-mode on
         then
+          SENTRY_EVENT_RESULT=ok
           log "Tesla BLE: Command sent to enable Sentry Mode."
         else
+          SENTRY_EVENT_RESULT=fail; SENTRY_EVENT_REASON="Tesla BLE 指令失敗"
           log "Tesla BLE: Failed to set Sentry Mode."
         fi
       elif [[ -n "${KEEP_AWAKE_WEBHOOK_URL:+x}" ]]
@@ -373,6 +395,7 @@ else
           "$KEEP_AWAKE_WEBHOOK_URL")
         
         log "Awake Webhook: Command sent \"start\""
+        SENTRY_EVENT_RESULT=ok
 
         # Extract HTTP status code
         http_status="${http_response: -3}"
@@ -381,11 +404,16 @@ else
         if [ "$http_status" -lt 200 ] || [ "$http_status" -ge 300 ]
         then
           # Log an error
+          SENTRY_EVENT_RESULT=fail; SENTRY_EVENT_REASON="Webhook HTTP $http_status"
           log "Awake Webhook: Failed to send command \"start\". Check if your KEEP_AWAKE_WEBHOOK_URL is set correctly. If it is, check the service receiving webhooks for logs."
         fi
       fi
+        if [ -n "$SENTRY_EVENT_RESULT" ]
+        then
+          report_sentry_event on "$SENTRY_EVENT_RESULT" "$SENTRY_EVENT_REASON"
+        fi
       else
-        : # Sentry Mode not enabled for this transfer (see log above)
+        report_sentry_event on skip "本次傳輸未啟用哨兵（設定關閉或電量不足）"
       fi
       ;;
     3)

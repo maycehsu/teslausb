@@ -524,6 +524,13 @@ function archive_teslacam_clips () {
   log "There are $event_count event folder(s) with $sentry_count file(s) and $trackmode_count track mode file(s) to move." \
       " $ignore_count short recording(s) will be skipped."
 
+  # Explicitly tell the Server when the scan found nothing to archive (0 pending files).
+  # When there are files, archive-clips.sh -> plan.sh posts the pending list before rsync.
+  if [ "$total_count" -eq 0 ] && [ -x /root/bin/report-pending.sh ]
+  then
+    /root/bin/report-pending.sh 0 || true
+  fi
+
   local archive_success=true
   if [[ "$total_count" -gt 0 ]]
   then
