@@ -2598,7 +2598,7 @@ def diagnostics_page(data, ctrl, level="basic"):
            "<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'><meta name='color-scheme' content='dark'>"
            "<title>診斷 · TeslaUSB</title><style>%s</style></head><body><main><header class='top'></header>%s"
            "</main><script>%s</script></body></html>") % (
-        CSS + MG.STORAGE_CSS + CONTROL_CSS + PAGE_CSS + LOG_CSS + SESSION_CSS + MORE_FOLD_CSS, diagnostics_html(data, ctrl, level), CONTROL_JS)
+        CSS + MG.STORAGE_CSS + CONTROL_CSS + PAGE_CSS + LOG_CSS + SESSION_CSS + MORE_FOLD_CSS + SPEED_STATS_CSS, diagnostics_html(data, ctrl, level), CONTROL_JS + SPEED_STATS_JS)
     return UI.decorate(doc, "diag", "診斷", HELP_DIAG)
 
 
@@ -3321,13 +3321,14 @@ def session_cards_html(sessions):
                 esc("%s：%s" % (s.get("failed_stage_label") or "失敗", _redact_ips(s.get("failure_reason") or "原因未記錄"))))
         cards.append(
             "<div class='scard%s' role='button' tabindex='0' data-detail='session' data-dv-title='連線詳情' data-rec='s' data-ts='%d' data-bad='%s'"
-            " data-outcome='%s' data-files='%d' data-bytes='%d'>"
+            " data-outcome='%s' data-files='%d' data-bytes='%d' data-empty='%s'>"
             "<div class='rc-top'><span class='ib %s'>%s</span><div class='rc-h'><div class='rc-title'>%s</div><div class='rc-sub'>%s</div></div>"
             "<span class='rc-time'>%s</span></div>"
             "%s"
             "<div class='rc-stats'><span>%s%s</span><span>%s%s</span><span>%s%s</span></div>"
             "<template class='dtpl'>%s</template></div>" % (
                 " live" if s.get("ongoing") else "", int(s["start_ts"]), bad, esc(outcome), files, nbytes,
+                "1" if is_no_pending_session(s) else "0",
                 tone, _isvg(GI[ic]), esc(title), esc(sub), esc(_md_hm(s["start_ts"])),
                 fail_line + fail_txt,
                 _isvg(GI["wifi"]), esc(wifi_txt),
@@ -3656,7 +3657,11 @@ def diagnostics_html(data, ctrl, level="basic"):
             "</div>"
             "<details class='dv-raw' id='pistate'><summary style='color:var(--accent)'>Pi 目前狀態與最近連線流程 ›</summary>%s</details>"
             "</div>" % (len(sessions), ok_n, bad_n, files, esc(R.hb(nbytes)), conn_n, _diag_state_html(data, ctrl)))
-        h.append("<div class='sect'><h2>連線階段紀錄</h2></div>")
+        h.append(connlog_head_html())
+        try:
+            h.append(ssid_speed_card_html(sessions))
+        except Exception:
+            pass
         h.append(session_cards_html(sessions) if sessions or ctrl is not None else "<div class='panel muted' style='padding:16px'>尚無連線階段</div>")
         h.append("<div class='sect'><h2>Wi-Fi 訊號紀錄</h2></div>" + wifi_entries_html(wentries))
         h.append("<details class='adv-disc'><summary><a href='/diagnostics?level=advanced'>進階：原始逐筆連線紀錄 ›</a></summary></details>")
@@ -3891,6 +3896,231 @@ function wifiDelete(btn){
 }
 document.addEventListener('DOMContentLoaded', function(){ if(document.getElementById('wifi-list')){ wifiRefresh(); setInterval(wifiRefresh, 15000); } });
 """
+
+
+# ---------------------------------------------------------------- diagnostics: per-SSID transfer speed stats + 隱藏無待傳 filter
+UNKNOWN_SSID = "未記錄 SSID"
+
+
+def _speed_color(bps):
+    """Same palette as the session card time bars: green >= 2 MB/s, blue 0.5-2 MB/s, orange < 0.5 MB/s."""
+    mb = (bps or 0) / MB_
+    if mb >= 2:
+        return "#34C759"
+    if mb >= 0.5:
+        return "#007AFF"
+    return "#FF9500"
+
+
+def session_speed_sample(s):
+    """Transfer sample of one session for the per-SSID stats, or None if it moved no data / has no usable duration.
+
+    Returns dict(ssid, bytes, files, sec, bps, rssi, ts). Speed = bytes / rsync transfer span (fallback: the
+    session average speed recorded by the Server).
+    """
+    tr = s.get("transfer") or {}
+    nbytes = int(tr.get("bytes") or 0)
+    if nbytes <= 0:
+        return None
+    sec = None
+    tdur = s.get("transfer_duration_sec")
+    if tdur and float(tdur) > 0 and not s.get("transfer_ongoing"):
+        sec = float(tdur)
+    elif tr.get("avg_bps"):
+        sec = nbytes / float(tr["avg_bps"])
+    elif s.get("transfer_start_ts"):
+        end = s.get("transfer_end_ts") or s.get("last_ts")
+        if end and end > s["transfer_start_ts"]:
+            sec = float(end - s["transfer_start_ts"])
+    if not sec or sec <= 0:
+        return None
+    w = s.get("wifi") or {}
+    ssid = (w.get("ssid") or "").strip() or UNKNOWN_SSID
+    rssi = w.get("rssi_dbm")
+    return {"ssid": ssid, "bytes": nbytes, "files": int(tr.get("files") or 0), "sec": sec,
+            "bps": nbytes / sec, "rssi": int(rssi) if rssi is not None else None,
+            "ts": float(s.get("start_ts") or 0)}
+
+
+def ssid_speed_stats(sessions):
+    """Group data-bearing transfer sessions by SSID.
+
+    Per SSID: weighted average speed (total bytes / total transfer seconds), min/max session speed, session count,
+    total files/bytes, average RSSI. Sorted by total bytes (desc), then weighted speed (desc), then SSID.
+    """
+    groups = {}
+    for s in sessions or []:
+        smp = session_speed_sample(s)
+        if not smp:
+            continue
+        g = groups.setdefault(smp["ssid"], {"ssid": smp["ssid"], "sessions": 0, "files": 0, "bytes": 0,
+                                          "sec": 0.0, "speeds": [], "rssis": [], "last_ts": 0.0})
+        g["sessions"] += 1
+        g["files"] += smp["files"]
+        g["bytes"] += smp["bytes"]
+        g["sec"] += smp["sec"]
+        g["speeds"].append(smp["bps"])
+        if smp["rssi"] is not None:
+            g["rssis"].append(smp["rssi"])
+        g["last_ts"] = max(g["last_ts"], smp["ts"])
+    out = []
+    for g in groups.values():
+        out.append({
+            "ssid": g["ssid"], "sessions": g["sessions"], "files": g["files"], "bytes": g["bytes"],
+            "sec": g["sec"], "avg_bps": g["bytes"] / g["sec"] if g["sec"] > 0 else None,
+            "min_bps": min(g["speeds"]), "max_bps": max(g["speeds"]),
+            "avg_rssi": (sum(g["rssis"]) / float(len(g["rssis"]))) if g["rssis"] else None,
+            "last_ts": g["last_ts"],
+        })
+    out.sort(key=lambda r: (-r["bytes"], -(r["avg_bps"] or 0), r["ssid"]))
+    return out
+
+
+def filter_sessions_range(sessions, rng, now=None):
+    """Same windows as the client-side 今天 / 近 7 日 / 全部 filter (by session start)."""
+    now = time.time() if now is None else now
+    if rng == "today":
+        lt = time.localtime(now)
+        midnight = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+        return [s for s in sessions if float(s.get("start_ts") or 0) >= midnight]
+    if rng == "week":
+        return [s for s in sessions if now - float(s.get("start_ts") or 0) <= 7 * 86400]
+    return list(sessions)
+
+
+def _dur_short(sec):
+    sec = int(round(sec or 0))
+    if sec < 60:
+        return "%d 秒" % sec
+    if sec < 3600:
+        return "%d 分鐘" % int(round(sec / 60.0))
+    return "%d 小時 %d 分" % (sec // 3600, int(round((sec % 3600) / 60.0)))
+
+
+def ssid_speed_rows_html(stats):
+    if not stats:
+        return "<div class='muted spd-empty'>此期間沒有實際傳輸資料的紀錄</div>"
+    top = max([r["avg_bps"] or 0 for r in stats] or [0])
+    rows = []
+    for r in stats:
+        avg = r["avg_bps"] or 0
+        pct = int(max(4, min(100, round(avg / top * 100)))) if top > 0 else 4
+        rng = (_speed_txt(r["min_bps"]) if abs(r["max_bps"] - r["min_bps"]) < 1 else
+               "%s – %s" % (_speed_txt(r["min_bps"]), _speed_txt(r["max_bps"])))
+        meta = "%d 次傳輸 · %d 檔 · %s · 傳輸 %s" % (r["sessions"], r["files"], R.hb(int(r["bytes"])), _dur_short(r["sec"]))
+        if r["avg_rssi"] is not None:
+            meta += " · 平均 %d dBm" % int(round(r["avg_rssi"]))
+        rows.append(
+            "<div class='spd-row'><div class='spd-top'><b>%s</b><span class='spd-avg'>%s</span></div>"
+            "<div class='spd-track'><i style='width:%d%%;background:%s'></i></div>"
+            "<div class='spd-meta'><span>%s</span><span>範圍 %s</span></div></div>" % (
+                esc(_redact_ips(r["ssid"])), esc(_speed_txt(avg)), pct, _speed_color(avg), esc(meta), esc(rng)))
+    return "".join(rows)
+
+
+def ssid_speed_card_html(sessions, now=None):
+    """傳輸速率統計 card: one block per time range; the range filter shows the matching block."""
+    blocks = []
+    for rng in ("today", "week", "all"):
+        stats = ssid_speed_stats(filter_sessions_range(sessions or [], rng, now))
+        blocks.append("<div class='spd-range' data-spd-range='%s'%s>%s</div>" % (
+            rng, "" if rng == "all" else " hidden", ssid_speed_rows_html(stats)))
+    return ("<div class='spd-card' id='ssid-speed'><div class='spd-head'><b>傳輸速率統計</b>"
+            "<small>依 SSID · 平均 = 總資料量 ÷ 總傳輸時間</small></div>%s</div>" % "".join(blocks))
+
+
+def is_no_pending_session(s):
+    """True for a finished session that simply had nothing to send (無檔案待傳).
+
+    Failures, interruptions / pending, ongoing sessions and anything that moved data are never hidden.
+    """
+    tr = s.get("transfer") or {}
+    if int(tr.get("files") or 0) > 0 or int(tr.get("bytes") or 0) > 0:
+        return False
+    if s.get("ongoing"):
+        return False
+    title, kind, outcome = session_status(s)
+    if outcome in ("failed", "pending", "live"):
+        return False
+    if s.get("transfer_ongoing"):
+        return False
+    return title == "無檔案待傳" or (tr.get("summary") == "無檔案待傳" and outcome == "success")
+
+
+def connlog_head_html():
+    return ("<div class='sect connlog-head'><h2>連線階段紀錄</h2>"
+            "<button type='button' class='hide-empty-chip' id='hide-empty' aria-pressed='false'>隱藏無待傳</button></div>"
+            "<div class='connlog-count muted' id='connlog-count' hidden></div>"
+            "<div class='panel muted connlog-none' id='connlog-none' style='padding:16px' hidden>此期間的紀錄都是無檔案待傳，已全部隱藏</div>")
+
+
+SPEED_STATS_CSS = """
+.spd-card{background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:14px 16px;margin-top:12px}
+.spd-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}
+.spd-head b{font-size:16px}.spd-head small{font-size:12px;color:var(--mut)}
+.spd-row{margin-top:12px}
+.spd-top{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+.spd-top b{font-size:14.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.spd-avg{font-size:15px;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap}
+.spd-track{height:8px;border-radius:999px;background:#EDEDF2;overflow:hidden;margin-top:6px}
+.spd-track i{display:block;height:100%;border-radius:999px}
+.spd-meta{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--mut);margin-top:5px;font-variant-numeric:tabular-nums}
+.spd-empty{padding:12px 0 2px;font-size:13.5px}
+.connlog-head{align-items:center}
+.hide-empty-chip{border:1px solid var(--line);background:var(--panel);color:var(--txt);font:inherit;font-size:13px;font-weight:600;border-radius:999px;padding:5px 12px;min-height:30px;cursor:pointer;touch-action:manipulation;white-space:nowrap}
+.hide-empty-chip.on{background:var(--accent,#007AFF);border-color:transparent;color:#fff}
+.connlog-count{font-size:12.5px;margin:-4px 4px 8px}
+.hidden-e{display:none!important}
+"""
+
+SPEED_STATS_JS = """(function(){
+var KEY='diag.hideEmpty';
+var chip=document.getElementById('hide-empty');
+if(!chip) return;
+var hide=false, range='all';
+try{ hide=localStorage.getItem(KEY)==='1'; }catch(e){}
+try{ var q=new URLSearchParams(location.search); if(q.has('hide_empty')) hide=q.get('hide_empty')!=='0'; }catch(e){}
+var on=document.querySelector('.segp [data-filter].on'); if(on) range=on.getAttribute('data-filter')||'all';
+function inRange(ts){
+  var now=Date.now()/1000;
+  if(range==='week') return (now-ts)<=7*86400;
+  if(range==='today'){ var mid=new Date(); mid.setHours(0,0,0,0); return ts>=mid.getTime()/1000; }
+  return true;
+}
+function refresh(){
+  chip.classList.toggle('on',hide); chip.setAttribute('aria-pressed',hide?'true':'false');
+  var shown=0, hidden=0, total=0;
+  document.querySelectorAll("[data-rec='s']").forEach(function(c){
+    var ts=parseFloat(c.getAttribute('data-ts')||'0');
+    var empty=c.getAttribute('data-empty')==='1';
+    c.classList.toggle('hidden-e', hide&&empty);
+    if(!inRange(ts)) return;
+    total++;
+    if(hide&&empty) hidden++; else shown++;
+  });
+  var cnt=document.getElementById('connlog-count'), none=document.getElementById('connlog-none');
+  if(cnt){
+    if(hide){ cnt.hidden=false; cnt.textContent='顯示 '+shown+' 筆，已隱藏 '+hidden+' 筆無待傳'; }
+    else { cnt.hidden=true; cnt.textContent=''; }
+  }
+  if(none) none.hidden=!(hide&&total>0&&shown===0);
+  document.querySelectorAll('[data-spd-range]').forEach(function(b){ b.hidden=b.getAttribute('data-spd-range')!==range; });
+  if(hide){ document.querySelectorAll('#connlog-panel .more-fold').forEach(function(d){ d.open=true; }); }
+}
+chip.addEventListener('click',function(){
+  hide=!hide;
+  try{ localStorage.setItem(KEY,hide?'1':'0'); }catch(e){}
+  refresh();
+});
+document.addEventListener('click',function(ev){
+  var t=ev.target.closest&&ev.target.closest('[data-filter]');
+  if(!t) return;
+  range=t.getAttribute('data-filter')||'all';
+  setTimeout(refresh,0);
+});
+refresh();
+})();"""
+
 
 
 if __name__ == "__main__":
