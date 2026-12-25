@@ -4244,11 +4244,11 @@ def diagnostics_html(data, ctrl, level="basic"):
             "</div>" % (len(sessions), ok_n, bad_n, files, esc(R.hb(nbytes)), conn_n, _diag_state_html(data, ctrl)))
         if ctrl is not None:
             h.append("<div class='rt-bar'>%s<span class='rt-msg' hidden></span></div>" % restart_transfer_button_html(ctrl, data, compact=True, sessions=sessions))
-        h.append(connlog_head_html())
         try:
-            h.append(ssid_speed_card_html(sessions))
+            h.append(ssid_speed_section_html(sessions))
         except Exception:
             pass
+        h.append(connlog_head_html())
         h.append(session_cards_html(sessions) if sessions or ctrl is not None else "<div class='panel muted' style='padding:16px'>尚無連線階段</div>")
         h.append("<div class='sect'><h2>Wi-Fi 訊號紀錄</h2></div>" + wifi_entries_html(wentries))
         h.append("<details class='adv-disc'><summary><a href='/diagnostics?level=advanced'>進階：原始逐筆連線紀錄 ›</a></summary></details>")
@@ -4612,8 +4612,18 @@ def ssid_speed_card_html(sessions, now=None):
         stats = ssid_speed_stats(filter_sessions_range(sessions or [], rng, now))
         blocks.append("<div class='spd-range' data-spd-range='%s'%s>%s</div>" % (
             rng, "" if rng == "all" else " hidden", ssid_speed_rows_html(stats)))
-    return ("<div class='spd-card' id='ssid-speed'><div class='spd-head'><b>傳輸速率統計</b>"
+    return ("<div class='spd-card panel' id='ssid-speed'><div class='spd-head'>"
             "<small>依 SSID · 平均 = 總資料量 ÷ 總傳輸時間</small></div>%s</div>" % "".join(blocks))
+
+
+def ssid_speed_section_html(sessions, now=None):
+    """Standalone 傳輸速率統計 section: its own section header + card, placed above 連線階段紀錄.
+
+    Follows the 今天 / 近 7 日 / 全部 range filter; independent of the 隱藏無待傳 toggle (which only
+    affects the 連線階段紀錄 cards).
+    """
+    return ("<div class='sect spd-sect' id='speed-sect'><h2>傳輸速率統計</h2></div>"
+            + ssid_speed_card_html(sessions, now))
 
 
 def is_no_pending_session(s):
@@ -4642,7 +4652,8 @@ def connlog_head_html():
 
 
 SPEED_STATS_CSS = """
-.spd-card{background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:14px 16px;margin-top:12px}
+.spd-card{background:var(--panel);border:0;border-radius:var(--card-r,22px);box-shadow:var(--card-sh,0 2px 12px rgba(0,0,0,.04));padding:14px 16px;margin-top:0}
+.spd-sect{margin-bottom:8px}
 .spd-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}
 .spd-head b{font-size:16px}.spd-head small{font-size:12px;color:var(--mut)}
 .spd-row{margin-top:12px}

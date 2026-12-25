@@ -86,7 +86,7 @@ class SpeedStatsTest(unittest.TestCase):
         self.assertEqual(len(allr), 3)
 
     def test_card_html_ranges_units_and_empty_state(self):
-        h = WEB.ssid_speed_card_html(self.sample(), self.now)
+        h = WEB.ssid_speed_section_html(self.sample(), self.now)
         self.assertIn("傳輸速率統計", h)
         for rng in ("today", "week", "all"):
             self.assertIn("data-spd-range='%s'" % rng, h)
