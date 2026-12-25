@@ -483,6 +483,28 @@ class ControlStore:
         if ctype == "recent_scan":
             self._kv_set("recent_scan_done", dict(at=now, status=status))
 
+    def store_recent_push(self, data):
+        """Pi daemon push (POST /api/v1/daemon/recent-scan): store the scan (and queue, if sent) in the
+        same kv entries that recent_state() reads. Raises ValueError on a malformed payload."""
+        if not isinstance(data, dict) or not isinstance(data.get("scan"), dict):
+            raise ValueError("field 'scan' (object) is required")
+        scan = data["scan"]
+        if "segments" in scan and not isinstance(scan.get("segments"), list):
+            raise ValueError("scan.segments must be a list")
+        queue = data.get("queue")
+        if queue is not None and not isinstance(queue, dict):
+            raise ValueError("field 'queue' must be an object")
+        reason = str(data.get("reason") or "auto")[:40]
+        now = time.time()
+        with self._lock:
+            self._kv_set("recent_scan", dict(scan, received_at=now, source="auto", reason=reason))
+            if isinstance(queue, dict):
+                self._kv_set("recent_queue", dict(queue, received_at=now, source="auto"))
+            self._kv_set("recent_scan_done", dict(at=now, status="acked", source="auto"))
+            self._conn.commit()
+            self._bump()
+        return dict(ok=True, received_at=now)
+
     def recent_state(self):
         """Latest scan + queue as reported by the Pi, plus the latest command of each recent_* type."""
         with self._lock:

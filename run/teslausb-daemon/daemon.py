@@ -928,6 +928,17 @@ class DaemonController:
             "last_error_key": "",
             "last_nas_retry_ts": 0.0,
         }
+        # Automatic RecentClips scan push (on connect / reconnect / snapshot link farm change)
+        self._recent_auto_lock = threading.Lock()
+        self._recent_srv_up = False
+        self._recent_ever_up = False
+        self._recent_need = None
+        self._recent_need_seq = 0
+        self._recent_pushed_sig = None
+        self._recent_sig_checked = 0.0
+        self._recent_push_busy = False
+        self._recent_retry_at = 0.0
+        self._recent_push_thread = None
 
     # ---- HTTP client ----
     def api_request(self, method, path, body=None, timeout=10):
@@ -1471,6 +1482,96 @@ class DaemonController:
         except Exception as e:
             LOG.debug("recent trigger check failed: %s", e)
         return False
+
+    # ---- Automatic RecentClips scan push ----
+    RECENT_SIG_CHECK_SEC = 60.0     # how often the (cheap, non-following) link farm signature is checked while online
+    RECENT_PUSH_RETRY_SEC = 60.0    # retry delay after a failed push while still connected
+
+    def _recent_signature(self):
+        if self.cfg.get("teslacam_link_dir"):
+            os.environ.setdefault("TESLACAM_LINK_DIR", self.cfg["teslacam_link_dir"])
+        return RU.link_farm_signature()
+
+    def recent_auto_tick(self, server_up, now=None):
+        """Called once per telemetry cycle with the heartbeat result. Never blocks: the scan and the
+        HTTP push run in a short-lived background thread."""
+        if RU is None or not self.cfg.get("server_url"):
+            return None
+        now = time.time() if now is None else now
+        start = None
+        try:
+            with self._recent_auto_lock:
+                was = self._recent_srv_up
+                self._recent_srv_up = bool(server_up)
+                if not server_up:
+                    return None
+                if not was:
+                    self._recent_need = "connect" if not self._recent_ever_up else "reconnect"
+                    self._recent_need_seq += 1
+                    self._recent_ever_up = True
+                    self._recent_retry_at = 0.0
+                elif (self._recent_need is None and not self._recent_push_busy
+                      and now - self._recent_sig_checked >= self.RECENT_SIG_CHECK_SEC):
+                    self._recent_sig_checked = now
+                    try:
+                        sig = self._recent_signature()
+                    except Exception as e:
+                        LOG.debug("recent signature failed: %s", e)
+                        sig = None
+                    if sig is not None and self._recent_pushed_sig is not None and sig != self._recent_pushed_sig:
+                        self._recent_need = "snapshot_change"
+                        self._recent_need_seq += 1
+                if self._recent_need and not self._recent_push_busy and now >= self._recent_retry_at:
+                    start = self._recent_need
+                    self._recent_push_busy = True
+            if start:
+                t = threading.Thread(target=self._recent_push_worker, args=(start,),
+                                     name="recent-auto-scan", daemon=True)
+                self._recent_push_thread = t
+                t.start()
+        except Exception as e:
+            LOG.debug("recent auto tick failed: %s", e)
+        return start
+
+    def _recent_push_worker(self, reason):
+        ok = False
+        sig = None
+        seq = None
+        try:
+            if self.cfg.get("teslacam_link_dir"):
+                os.environ.setdefault("TESLACAM_LINK_DIR", self.cfg["teslacam_link_dir"])
+            with self._recent_auto_lock:
+                seq = self._recent_need_seq
+            sig = RU.link_farm_signature()
+            scan = RU.scan()
+            body = {"scan": scan, "reason": reason, "signature": sig, "daemon_version": DAEMON_VERSION}
+            try:
+                body["queue"] = RU.queue_summary()
+            except Exception as e:
+                LOG.debug("recent queue summary failed: %s", e)
+            status, _ = self.api_request("POST", "/api/v1/daemon/recent-scan", body, timeout=20)
+            ok = status == 200
+            if ok:
+                LOG.info("recent auto scan pushed (%s): %d segments, %d clips", reason,
+                         len(scan.get("segments") or []), int(scan.get("clip_count") or 0))
+            else:
+                LOG.info("recent auto scan push failed (%s): HTTP %s", reason, status)
+        except Exception as e:
+            LOG.info("recent auto scan push failed (%s): %s", reason, e)
+        finally:
+            with self._recent_auto_lock:
+                self._recent_push_busy = False
+                if ok:
+                    self._recent_pushed_sig = sig
+                    self._recent_sig_checked = time.time()
+                    # Clear the request only if nothing newer was requested while we were pushing.
+                    if self._recent_need_seq == seq:
+                        self._recent_need = None
+                    self._recent_retry_at = 0.0
+                else:
+                    if self._recent_need is None:
+                        self._recent_need = reason
+                    self._recent_retry_at = time.time() + self.RECENT_PUSH_RETRY_SEC
 
     def recent_command(self, ctype, payload):
         if RU is None:
@@ -2711,6 +2812,10 @@ class DaemonController:
             self.evaluate_connectivity(sample, ts_sample, nas_up, nas_error=nas_err, scan_result=scan_res)
             self.record_wifi_sample(sample, nas_up)
             self.recent_maybe_trigger()
+            try:
+                self.recent_auto_tick(bool(nas_up))
+            except Exception as e:
+                LOG.debug("recent auto tick failed: %s", e)
             if nas_up:
                 self.push_wifi_log()
                 self.push_connectivity_events()

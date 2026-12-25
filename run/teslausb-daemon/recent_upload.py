@@ -23,6 +23,7 @@ import fcntl
 import json
 import os
 import re
+import stat as stat_mod
 import sys
 import tempfile
 import time
@@ -200,6 +201,58 @@ def scan(save=True):
         except OSError:
             pass
     return res
+
+
+def link_farm_signature(base=None):
+    """Cheap change signature of the RecentClips snapshot link farm.
+
+    Uses only directory listings, lstat and readlink, so snapshot symlinks are never followed and
+    autofs never mounts a snapshot. Changes whenever make_snapshot.sh adds/retargets links or
+    release_snapshot.sh removes links of a released snapshot."""
+    import hashlib
+    base = base or link_dir()
+    root = os.path.join(base, "RecentClips")
+    h = hashlib.sha256()
+
+    def add(path, label):
+        try:
+            st = os.lstat(path)
+        except OSError:
+            h.update((label + "|?" + chr(10)).encode("utf-8", "surrogateescape"))
+            return
+        target = ""
+        if stat_mod.S_ISLNK(st.st_mode):
+            try:
+                target = os.readlink(path)
+            except OSError:
+                target = "?"
+        h.update(("%s|%d|%d|%s" % (label, st.st_mtime_ns, st.st_ino, target) + chr(10)).encode("utf-8", "surrogateescape"))
+
+    try:
+        entries = sorted(os.listdir(root))
+        rst = os.lstat(root)
+        h.update(("root|%d" % rst.st_mtime_ns + chr(10)).encode())
+    except OSError:
+        return "missing"
+    for n in entries:
+        p = os.path.join(root, n)
+        if CLIP_RE.match(n):
+            add(p, n)
+        elif DATE_DIR_RE.match(n):
+            try:
+                dst = os.lstat(p)
+            except OSError:
+                continue
+            if not stat_mod.S_ISDIR(dst.st_mode):
+                continue
+            h.update(("%s/|%d" % (n, dst.st_mtime_ns) + chr(10)).encode())
+            try:
+                names = sorted(os.listdir(p))
+            except OSError:
+                continue
+            for m in names:
+                add(os.path.join(p, m), "%s/%s" % (n, m))
+    return h.hexdigest()
 
 
 def latest_scan():

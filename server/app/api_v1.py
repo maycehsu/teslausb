@@ -895,6 +895,19 @@ def handle_api_v1(handler, method, raw_path, qs):
         handler._json(200, dict(ok=True, daemon=presence))
         return True
 
+    if sub == "daemon/recent-scan" and method == "POST":
+        body, err = _read_json_body(handler, 4194304)
+        if err:
+            handler._json(400, dict(error=err))
+            return True
+        try:
+            res = ctrl.store_recent_push(body)
+        except ValueError as e:
+            handler._json(400, dict(error=str(e)))
+            return True
+        handler._json(200, res)
+        return True
+
     if sub == "daemon/connectivity-logs" and method == "POST":
         body, err = _read_json_body(handler, 524288)
         if err:

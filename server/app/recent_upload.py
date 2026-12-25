@@ -128,9 +128,11 @@ function renderScan(){
   if(cmdPending(c)){msg('#scanmsg','Pi 正在掃描循環錄影，請稍候…')}
   else if(c&&c.status==='failed'&&(!sc||(c.completed_at||0)>(sc.received_at||0))){msg('#scanmsg','掃描失敗：'+(c.error||'未知錯誤'),'err')}
   else if($('#scanmsg').textContent.indexOf('正在掃描')>=0||$('#scanmsg').textContent.indexOf('送出掃描')>=0){msg('#scanmsg',sc?'掃描完成':'')}
-  if(!sc){box.innerHTML='<div class="muted" style="margin-top:8px">尚未掃描。按下「掃描循環錄影」查看 Pi 上可挑選的時段。</div>';$('#picker').hidden=true;return}
+  if(!sc){box.innerHTML='<div class="muted" style="margin-top:8px">尚未取得循環錄影清單。Pi 每次連線時會自動更新；也可以在 Pi 在線時按下「掃描循環錄影」。</div>';$('#picker').hidden=true;return}
   var ss=segs();
-  var h='<div class="muted" style="margin-top:8px">掃描時間 '+esc(sc.scanned_text||'')+'（'+esc(ago(sc.scanned_at))+'）· 共 '+ss.length+' 個時段 · '+esc(sc.clip_count||0)+' 個檔案 · '+esc(size(sc.bytes))+'</div>';
+  var src=sc.source==='auto'?' · Pi 連線時自動更新':'';
+  var off=st.connected?'':' · Pi 目前離線，顯示上次更新的清單';
+  var h='<div class="muted" style="margin-top:8px">上次更新 '+esc(sc.scanned_text||'')+'（'+esc(ago(sc.scanned_at))+'）'+src+off+' · 共 '+ss.length+' 個時段 · '+esc(sc.clip_count||0)+' 個檔案 · '+esc(size(sc.bytes))+'</div>';
   if(!ss.length){h+='<div class="muted" style="margin-top:8px">目前沒有可挑選的循環錄影。</div>'}
   ss.forEach(function(s){
     var cross=ymd(s.end-1)!==ymd(s.start);
@@ -236,7 +238,7 @@ def recent_page(css=""):
            "<header class='top'></header>"
            "<div class='row' style='margin:0 2px 12px'><a class='lnk' href='/cam'>‹ 返回影片庫</a><span class='pill' id='conn'>…</span></div>"
            "<section class='card'><h2>掃描循環錄影</h2>"
-           "<div class='muted'>列出 Pi 快照中仍保留的循環錄影（RecentClips）時段。挑選的片段會併入原本的上傳流程，計入待傳數量與進度，中斷後會自動續傳。</div>"
+           "<div class='muted'>列出 Pi 快照中仍保留的循環錄影（RecentClips）時段。Pi 每次連線時會自動更新這份清單，離線時仍可查看上次更新的結果。挑選的片段會併入原本的上傳流程，計入待傳數量與進度，中斷後會自動續傳。</div>"
            "<div class='muted' id='pausenote' hidden style='color:var(--warn);margin-top:6px'>上傳目前已暫停，佇列中的項目會在恢復上傳後傳送。</div>"
            "<div class='row' style='margin-top:12px'><button type='button' class='btn' id='scan'>掃描循環錄影</button></div>"
            "<div class='msg' id='scanmsg'></div><div id='segs'></div>"
