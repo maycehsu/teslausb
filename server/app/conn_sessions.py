@@ -1387,7 +1387,7 @@ def _attach_reported_plans(sessions, plans, now, gap):
 
 
 PENDING_UNREPORTED_TITLE = "未回報待傳清單"
-ZERO_PENDING_LIVE_TITLE = "無待傳檔案（已檢查）"
+ZERO_PENDING_LIVE_TITLE = "無待傳檔案"
 
 
 def _apply_pending_report(s, res):

@@ -65,7 +65,7 @@ class ZeroPendingTest(unittest.TestCase):
         self.assertIn(">0 檔<", face)
         self.assertIn("無待傳", face)
         self.assertIn("待傳清單", detail)
-        self.assertIn("Pi 已檢查，無待傳檔案", detail)
+        self.assertIn("0 檔（無待傳檔案）", detail)
 
     def test_live_session_with_zero_plan_shows_checked(self):
         t0 = time.time() - 120
@@ -74,7 +74,7 @@ class ZeroPendingTest(unittest.TestCase):
         s = ss[0]
         self.assertTrue(s["pending_reported"])
         if s.get("ongoing"):
-            self.assertEqual(s["status_title"], "無待傳檔案（已檢查）")
+            self.assertEqual(s["status_title"], "無待傳檔案")
 
     def test_live_session_without_plan_is_not_confirmed(self):
         t0 = time.time() - 120
@@ -82,7 +82,7 @@ class ZeroPendingTest(unittest.TestCase):
                                daemon_status={"connected": True}, plans=[])
         s = ss[0]
         self.assertFalse(s["pending_reported"])
-        self.assertNotEqual(s["status_title"], "無待傳檔案（已檢查）")
+        self.assertNotEqual(s["status_title"], "無待傳檔案")
 
     def test_failure_before_plan_stays_failure(self):
         t0 = self.t0
