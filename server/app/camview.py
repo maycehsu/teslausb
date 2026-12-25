@@ -126,20 +126,26 @@ function renderList(j){
   if(j.error){$('#evs').innerHTML='<div class="err">'+esc(j.error)+'</div>';return}
   if(!evs.length){$('#evs').innerHTML='<div class="panel empty">Server 上還沒有行車紀錄影片。<br>teslausb 上傳後，哨兵與保存的事件會出現在這裡。<div class="muted" style="margin-top:6px">資料夾：'+esc(j.root)+'</div></div>';return}
   var h='';
-  ['sentry','saved','recent'].forEach(function(k){
-    if(filter!=='all'&&filter!==k)return;
-    var g=evs.filter(function(e){return e.kind===k}); if(!g.length)return;
-    h+='<h2>'+KINDZH[k]+' <small>'+g.length+' 個事件</small></h2><div class="evgrid">';
-    g.forEach(function(e){
-      var loc=(e.lat!=null&&e.lon!=null)?' · <a class="map" href="'+mapUrl(e)+'" target="_blank" rel="noopener" onclick="event.stopPropagation()">📍 '+esc(e.city||'地圖')+'</a>':(e.city?' · '+esc(e.city):'');
-      h+='<div class="ev" role="link" tabindex="0" data-id="'+esc(e.id)+'"><div class="th">'+(e.thumb?'<img loading="lazy" alt="" src="'+furl(e.thumb)+'">':'無縮圖')+
-         '<span class="chip kind '+k+'">'+KINDZH[k]+'</span><span class="dur">'+durZh(e.duration)+'</span></div>'+
-         '<div class="bd"><div class="t1">'+esc(wall(e.start))+'</div>'+
-         (e.reason?'<div class="t2">'+esc(reasonZh(e.reason))+'</div>':'')+
-         '<div class="t2">'+e.segments+' 段 · '+e.cameras.length+' 個鏡頭'+loc+'</div></div></div>';
+  function card(e){
+    var k=e.kind, loc=(e.lat!=null&&e.lon!=null)?' · <a class="map" href="'+mapUrl(e)+'" target="_blank" rel="noopener" onclick="event.stopPropagation()">📍 '+esc(e.city||'地圖')+'</a>':(e.city?' · '+esc(e.city):'');
+    return '<div class="ev" role="link" tabindex="0" data-id="'+esc(e.id)+'" data-kind="'+esc(k)+'"><div class="th">'+(e.thumb?'<img loading="lazy" alt="" src="'+furl(e.thumb)+'">':'無縮圖')+
+       '<span class="chip kind '+esc(k)+'">'+esc(KINDZH[k]||k)+'</span><span class="dur">'+durZh(e.duration)+'</span></div>'+
+       '<div class="bd"><div class="t1">'+esc(wall(e.start))+'</div>'+
+       (e.reason?'<div class="t2">'+esc(reasonZh(e.reason))+'</div>':'')+
+       '<div class="t2">'+e.segments+' 段 · '+e.cameras.length+' 個鏡頭'+loc+'</div></div></div>';
+  }
+  /* newest first by the event start epoch (clip file-name time); ties broken by id for a stable order */
+  function byTime(a,b){ var d=(Number(b.start)||0)-(Number(a.start)||0); if(d)return d; var x=String(a.id||''),y=String(b.id||''); return x<y?-1:x>y?1:0; }
+  if(filter==='all'){
+    /* 「全部」: every type in ONE chronological grid, no per-category headings; the chip on each card shows its type */
+    h='<div class="evgrid" data-view="all">'+evs.slice().sort(byTime).map(card).join('')+'</div>';
+  } else {
+    ['sentry','saved','recent'].forEach(function(k){
+      if(filter!==k)return;
+      var g=evs.filter(function(e){return e.kind===k}).sort(byTime); if(!g.length)return;
+      h+='<h2>'+KINDZH[k]+' <small>'+g.length+' 個事件</small></h2><div class="evgrid" data-view="'+k+'">'+g.map(card).join('')+'</div>';
     });
-    h+='</div>';
-  });
+  }
   $('#evs').innerHTML=h||'<div class="panel empty">這個分類沒有事件</div>';
   $$('#evs .ev').forEach(function(el){ var go=function(ev){ if(ev.target.closest&&ev.target.closest('a'))return; location.hash='#e='+encodeURIComponent(el.getAttribute('data-id')); };
     el.addEventListener('click',go); el.addEventListener('keydown',function(ev){ if(ev.key==='Enter')go(ev) }); });
