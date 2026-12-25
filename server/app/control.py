@@ -34,7 +34,11 @@ VALID_CATEGORIES = ("SentryClips", "SavedClips", "RecentClips")
 EVENT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
 DAEMON_ONLINE_TTL = 45.0
 DEFAULT_SENTRY_SETTINGS = dict(sentry_on_transfer=True, sentry_min_battery_pct=20, updated_at=None, updated_by="system")
-CONN_EVENTS_MAX = 2000
+CONN_EVENTS_MAX = 2000  # legacy name; retention is now split (see below)
+# ssid_scan rows are high-frequency (driving scans) and must never evict real connection events.
+CONN_SCAN_MAX = 2000
+CONN_NONSCAN_MAX = 5000
+SCAN_STEPS = ("ssid_scan", "ssid_scan_detail")
 VALID_CONN_TIERS = ("basic", "advanced")
 BASIC_CONN_STEPS = ("ssid_scan", "ssid_connected", "tailscale_connected", "nas_connected", "error")
 VALID_FAILED_STEPS = ("ssid_scan", "ssid_connected", "tailscale_connected", "nas_connected", "unknown")
@@ -64,6 +68,13 @@ class ControlStore:
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=10.0)
         self._conn.row_factory = sqlite3.Row
         self._init_db()
+        try:
+            self.archive_connectivity_events()
+            import conn_sessions as _CS
+            if hasattr(_CS, "backfill_connection_sessions"):
+                _CS.backfill_connection_sessions(self)
+        except Exception:
+            pass
 
     def close(self):
         with self._lock:
@@ -147,6 +158,28 @@ class ControlStore:
             )
             cur.execute("CREATE INDEX IF NOT EXISTS idx_conn_events_ts ON connectivity_events(ts_epoch DESC, seq DESC, id DESC)")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_conn_events_tier_ts ON connectivity_events(tier, ts_epoch DESC, seq DESC, id DESC)")
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS connection_sessions (
+                    session_id TEXT PRIMARY KEY,
+                    start_ts REAL NOT NULL,
+                    end_ts REAL,
+                    last_ts REAL,
+                    ssid TEXT,
+                    status TEXT,
+                    is_active INTEGER NOT NULL DEFAULT 0,
+                    transfer_bytes INTEGER NOT NULL DEFAULT 0,
+                    transfer_files INTEGER NOT NULL DEFAULT 0,
+                    pending_files INTEGER,
+                    pending_events INTEGER,
+                    updated_at REAL NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    source_json TEXT NOT NULL DEFAULT '{}'
+                )
+                """
+            )
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_connection_sessions_start ON connection_sessions(start_ts DESC)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_connection_sessions_active ON connection_sessions(is_active)")
             # Initialize default pause state if absent
             if cur.execute("SELECT 1 FROM kv WHERE key='upload_paused'").fetchone() is None:
                 default_pause = dict(paused=False, updated_at=None, updated_by="system", reason="")
@@ -900,21 +933,23 @@ class ControlStore:
                 else:
                     duplicates += 1
             if ingested > 0:
-                self._conn.execute(
-                    """
-                    DELETE FROM connectivity_events
-                    WHERE id NOT IN (
-                        SELECT id FROM connectivity_events
-                        ORDER BY ts_epoch DESC, seq DESC, id DESC
-                        LIMIT ?
-                    )
-                    """,
-                    (CONN_EVENTS_MAX,),
-                )
+                # Snapshot raw events into the session archive BEFORE any pruning, so connection
+                # history survives even if raw rows are later removed.
+                try:
+                    self._archive_conn_events_locked()
+                except Exception:
+                    pass
+                self._prune_connectivity_locked()
                 self._conn.commit()
                 self._bump()
             total = self._conn.execute("SELECT COUNT(*) FROM connectivity_events").fetchone()[0]
-            return dict(ingested=ingested, duplicates=duplicates, rejected=rejected, total=total)
+        if ingested > 0:
+            try:
+                import conn_sessions as _CS
+                _CS.sync_connection_sessions(self, None)
+            except Exception:
+                pass
+        return dict(ingested=ingested, duplicates=duplicates, rejected=rejected, total=total)
 
     def list_connectivity_events(self, level="basic", limit=100, since_epoch=None):
         lvl = str(level or "basic").strip().lower()
@@ -1209,3 +1244,124 @@ class ControlStore:
                 pending_commands=self.pending_command_count(),
                 exclude_count=len(self.list_excludes()),
             )
+
+    # ---- connection session persistence (連線階段紀錄) ----
+    def _prune_connectivity_locked(self):
+        """Retention split by kind: ssid_scan rows are capped separately so a scan flood never evicts
+        real connection events (ssid_connected, tailscale_*, nas_*, rsync_*, sentry_*, disconnects, errors)."""
+        marks = ",".join("?" for _ in SCAN_STEPS)
+        self._conn.execute(
+            "DELETE FROM connectivity_events WHERE step IN (%s) AND id NOT IN ("
+            "SELECT id FROM connectivity_events WHERE step IN (%s) ORDER BY ts_epoch DESC, seq DESC, id DESC LIMIT ?)"
+            % (marks, marks),
+            tuple(SCAN_STEPS) + tuple(SCAN_STEPS) + (CONN_SCAN_MAX,),
+        )
+        self._conn.execute(
+            "DELETE FROM connectivity_events WHERE step NOT IN (%s) AND id NOT IN ("
+            "SELECT id FROM connectivity_events WHERE step NOT IN (%s) ORDER BY ts_epoch DESC, seq DESC, id DESC LIMIT ?)"
+            % (marks, marks),
+            tuple(SCAN_STEPS) + tuple(SCAN_STEPS) + (CONN_NONSCAN_MAX,),
+        )
+
+    def list_all_connectivity_events(self):
+        """Every stored connectivity event (no 500 cap), oldest first."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM connectivity_events ORDER BY ts_epoch ASC, seq ASC, id ASC").fetchall()
+            return [self._row_to_conn_event(r) for r in rows]
+
+    def _archive_conn_events_locked(self):
+        rows = self._conn.execute("SELECT * FROM connectivity_events").fetchall()
+        arch = self._kv_get("connection_event_archive") or {}
+        if not isinstance(arch, dict):
+            arch = {}
+        changed = False
+        for r in rows:
+            ev = self._row_to_conn_event(r)
+            key = str(ev.get("id"))
+            if key not in arch:
+                arch[key] = ev
+                changed = True
+        if changed:
+            self._kv_set("connection_event_archive", arch)
+        return arch
+
+    def archive_connectivity_events(self):
+        with self._lock:
+            arch = self._archive_conn_events_locked()
+            self._conn.commit()
+            return list(arch.values())
+
+    def get_connection_event_archive(self):
+        with self._lock:
+            arch = self._kv_get("connection_event_archive") or {}
+            return list(arch.values()) if isinstance(arch, dict) else []
+
+    def get_session_sources(self):
+        with self._lock:
+            src = self._kv_get("connection_session_sources") or {}
+            return src if isinstance(src, dict) else {}
+
+    def set_session_sources(self, src):
+        with self._lock:
+            self._kv_set("connection_session_sources", src)
+            self._conn.commit()
+
+    def get_session_sync_sig(self):
+        with self._lock:
+            return self._kv_get("connection_session_sig")
+
+    def set_session_sync_sig(self, sig):
+        with self._lock:
+            self._kv_set("connection_session_sig", sig)
+            self._conn.commit()
+
+    def list_connection_sessions(self):
+        """Persisted sessions, newest first: list of dict(session_id, payload, source, updated_at)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM connection_sessions ORDER BY start_ts DESC").fetchall()
+        out = []
+        for r in rows:
+            try:
+                payload = json.loads(r["payload_json"])
+            except ValueError:
+                continue
+            try:
+                source = json.loads(r["source_json"] or "{}")
+            except ValueError:
+                source = {}
+            out.append(dict(session_id=r["session_id"], payload=payload, source=source, updated_at=r["updated_at"]))
+        return out
+
+    def upsert_connection_sessions(self, records):
+        """records: list of dict(session_id, payload, source). Upsert by session_id."""
+        now = time.time()
+        with self._lock:
+            for rec in records:
+                p = rec["payload"]
+                w = p.get("wifi") or {}
+                tr = p.get("transfer") or {}
+                self._conn.execute(
+                    """
+                    INSERT INTO connection_sessions(session_id, start_ts, end_ts, last_ts, ssid, status, is_active,
+                        transfer_bytes, transfer_files, pending_files, pending_events, updated_at, payload_json, source_json)
+                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(session_id) DO UPDATE SET
+                        start_ts=excluded.start_ts, end_ts=excluded.end_ts, last_ts=excluded.last_ts,
+                        ssid=excluded.ssid, status=excluded.status, is_active=excluded.is_active,
+                        transfer_bytes=excluded.transfer_bytes, transfer_files=excluded.transfer_files,
+                        pending_files=excluded.pending_files, pending_events=excluded.pending_events,
+                        updated_at=excluded.updated_at, payload_json=excluded.payload_json, source_json=excluded.source_json
+                    """,
+                    (
+                        rec["session_id"], float(p.get("start_ts") or 0), p.get("end_ts"), p.get("last_ts"),
+                        w.get("ssid"), p.get("outcome") or p.get("status_title"),
+                        1 if p.get("ongoing") else 0,
+                        int(tr.get("bytes") or 0), int(tr.get("files") or 0),
+                        p.get("pending_reported_files"), p.get("pending_reported_events"),
+                        now, json.dumps(p, ensure_ascii=False, default=str),
+                        json.dumps(rec.get("source") or {}, ensure_ascii=False, default=str),
+                    ),
+                )
+            self._conn.commit()

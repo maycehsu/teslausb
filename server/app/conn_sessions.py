@@ -742,8 +742,18 @@ def _tailscale_path(s, res, is_last, daemon_status):
     return {"ts_path": path, "ts_path_derp": derp, "ts_path_label": path_label(path, derp)}
 
 
-def collect(ctrl, data, level="all", limit=50, now=None):
-    """Convenience: gather inputs from the control store and report data."""
+def collect(ctrl, data, level="all", limit=None, now=None):
+    """Convenience: gather inputs from the control store and report data.
+
+    Sessions are persisted in control.db (connection_sessions); closed history is read from there and only
+    refreshed when inputs changed. Falls back to rebuilding from raw events when the store has no persistence.
+    """
+    if ctrl is not None and hasattr(ctrl, "list_connection_sessions"):
+        try:
+            sessions = sync_connection_sessions(ctrl, data, now=now)
+            return sessions[:limit] if limit else sessions
+        except Exception:
+            pass
     events = ctrl.list_connectivity_events(level="all", limit=500) if ctrl is not None else []
     dc = None
     ds = None
@@ -1501,3 +1511,280 @@ def _merge_sentry_continuations(sessions):
                 continue
         out.append(s)
     return out
+
+
+# ---------------------------------------------------------------------------------------------
+# Persisted connection sessions (connection_sessions table in control.db).
+#
+# Raw inputs (Pi connectivity events, Server rsync sessions, plans, marks, presence gaps) are kept in a
+# session source archive that is never pruned with connectivity_events. Sessions are rebuilt from that
+# archive only when an input changed (signature), then upserted into connection_sessions. Page loads with
+# unchanged inputs read the stored rows directly. Stored rows are merged so a poorer rebuild (e.g. raw
+# events pruned before they were archived) never erases richer persisted details.
+# ---------------------------------------------------------------------------------------------
+
+def _ev_key(e):
+    if e.get("id"):
+        return "id:" + str(e["id"])
+    return "k:%s:%s:%s:%s" % (e.get("ts_epoch"), e.get("seq"), e.get("step"), e.get("ssid"))
+
+
+def _nas_key(ns):
+    return "n:%.3f" % _f(ns.get("start"), 0.0)
+
+
+def _plan_key(p):
+    return "p:%s:%s" % (p.get("id"), p.get("received"))
+
+
+def _gap_key(g):
+    return "g:%s:%s" % (g.get("offline_ts"), g.get("online_ts"))
+
+
+def _jsonable(x):
+    import json
+    return json.loads(json.dumps(x, ensure_ascii=False, default=str))
+
+
+def _merge_sources(ctrl, data, gaps):
+    """Union archived inputs with current inputs; current version wins for the same key (e.g. running transfer)."""
+    src = ctrl.get_session_sources() or {}
+    events = {}
+    for e in src.get("events") or []:
+        events[_ev_key(e)] = e
+    for e in ctrl.get_connection_event_archive() or []:
+        events[_ev_key(e)] = e
+    for e in ctrl.list_all_connectivity_events() or []:
+        events[_ev_key(e)] = e
+    nas = {}
+    for ns in src.get("nas") or []:
+        nas[_nas_key(ns)] = ns
+    for ns in (data or {}).get("sessions") or []:
+        if _f(ns.get("start")) is not None:
+            nas[_nas_key(ns)] = _jsonable(ns)
+    plans = {}
+    for p in src.get("plans") or []:
+        plans[_plan_key(p)] = p
+    cur_plans = _plans_from_data(data)
+    for p in cur_plans or []:
+        plans[_plan_key(p)] = _jsonable(p)
+    gp = {}
+    for g in src.get("gaps") or []:
+        gp[_gap_key(g)] = g
+    for g in gaps or []:
+        gp[_gap_key(g)] = _jsonable(g)
+    marks = dict(src.get("marks") or {})
+    for k, v in ((data or {}).get("marks") or {}).items():
+        if v is not None:
+            marks[k] = v
+    out = dict(events=sorted(events.values(), key=lambda e: (_f(e.get("ts_epoch"), 0), e.get("seq") or 0)),
+               nas=sorted(nas.values(), key=lambda s: _f(s.get("start"), 0)),
+               plans=sorted(plans.values(), key=lambda p: _f(p.get("received"), _f(p.get("created"), 0))),
+               gaps=sorted(gp.values(), key=lambda g: _f(g.get("offline_ts"), 0)),
+               marks=marks,
+               plans_known=bool(src.get("plans_known")) or cur_plans is not None)
+    return out
+
+
+def _sources_sig(src, dc, ds):
+    import hashlib, json
+    ds = ds or {}
+    live = {k: ds.get(k) for k in ("current_ssid", "signal_dbm", "tailscale_online", "upload_state",
+                                   "tailscale_path", "tailscale_path_derp")} if dc else None
+    blob = json.dumps([src.get("events"), src.get("nas"), src.get("plans"), src.get("gaps"), src.get("marks"),
+                       src.get("plans_known"), dc, live], sort_keys=True, default=str)
+    return hashlib.sha1(blob.encode("utf-8")).hexdigest()
+
+
+def _span(p):
+    a = _f(p.get("start_ts"), 0.0)
+    b = _f(p.get("last_ts"), None)
+    if b is None:
+        b = _f(p.get("end_ts"), a)
+    return a, max(a, b)
+
+
+def _overlap(p, q):
+    a0, a1 = _span(p)
+    b0, b1 = _span(q)
+    if abs(a0 - b0) <= 2:
+        return 1e9 - abs(a0 - b0)
+    lo, hi = max(a0, b0), min(a1, b1)
+    if hi >= lo and (hi > lo or (a0 <= b0 <= a1) or (b0 <= a0 <= b1)):
+        return (hi - lo) + 1.0
+    return 0.0
+
+
+def _pi_events(p):
+    return sum(1 for e in (p or {}).get("events") or [] if e.get("source") == "pi")
+
+
+def _richness(p):
+    w = (p or {}).get("wifi") or {}
+    score = _pi_events(p)
+    if w.get("ssid"):
+        score += 1000
+    if w.get("rssi_dbm") is not None:
+        score += 100
+    return score
+
+
+_KEEP_IF_MISSING = ("pending_reported_files", "pending_reported_events", "pending_reported_at", "pending_reports")
+
+
+def _merge_payload(old, new):
+    """Combine a persisted payload with a freshly rebuilt one without losing richer stored details."""
+    if not old:
+        return new
+    if not new:
+        return old
+    if _richness(new) >= _richness(old):
+        base, other = dict(new), old
+    else:
+        base, other = dict(old), new
+    bw = dict(base.get("wifi") or {})
+    ow = other.get("wifi") or {}
+    for k in ("ssid", "rssi_dbm", "rssi_min"):
+        if bw.get(k) in (None, "") and ow.get(k) not in (None, ""):
+            bw[k] = ow[k]
+    base["wifi"] = bw
+    # transfer totals: keep the larger recorded transfer (rsync logs may rotate)
+    bt = dict(base.get("transfer") or {})
+    ot = other.get("transfer") or {}
+    if int(ot.get("bytes") or 0) > int(bt.get("bytes") or 0) or int(ot.get("files") or 0) > int(bt.get("files") or 0):
+        for k in ("files", "bytes", "summary", "state", "avg_bps", "nas_sessions", "statuses"):
+            if k in ot:
+                bt[k] = ot[k]
+        for k in ("transfer_start_ts", "transfer_end_ts", "transfer_duration_sec", "transfer_span_state"):
+            if other.get(k) is not None:
+                base[k] = other[k]
+    base["transfer"] = bt
+    # pending report: a stored explicit report is never lost
+    if other.get("pending_reported") and not base.get("pending_reported"):
+        for k in _KEEP_IF_MISSING + ("pending_reported",):
+            if k in other:
+                base[k] = other[k]
+    elif base.get("pending_reported"):
+        for k in _KEEP_IF_MISSING:
+            if base.get(k) is None and other.get(k) is not None and other.get("pending_reported"):
+                base[k] = other[k]
+    # confirmed disconnect reason beats an inferred / unknown one
+    if other.get("disconnect_confirmed") and not base.get("disconnect_confirmed") and not base.get("ongoing"):
+        for k in ("disconnect_reason_code", "disconnect_reason", "disconnect_source", "disconnect_confirmed",
+                  "disconnect_ts", "disconnect_detail", "disconnect_backfilled"):
+            if k in other:
+                base[k] = other[k]
+    if _pi_events(other) > _pi_events(base):
+        base["events"] = other.get("events")
+    return base
+
+
+def _refresh_live(p, now):
+    p = dict(p)
+    if p.get("ongoing"):
+        st = _f(p.get("start_ts"), now)
+        p["duration_sec"] = max(0, int(round(now - st)))
+        if p.get("wifi_ongoing") and p.get("wifi_start_ts") is not None:
+            p["wifi_duration_sec"] = max(0, int(round(now - _f(p["wifi_start_ts"], now))))
+        if p.get("transfer_ongoing") and p.get("transfer_start_ts") is not None:
+            p["transfer_duration_sec"] = max(0, int(round(now - _f(p["transfer_start_ts"], now))))
+    return p
+
+
+def _assign_sources(src, sessions_sorted):
+    """Slice archived inputs per session window (for source_json bookkeeping)."""
+    out = []
+    n = len(sessions_sorted)
+    for i, p in enumerate(sessions_sorted):
+        lo = _f(p.get("start_ts"), 0) - 5
+        hi = _f(sessions_sorted[i + 1].get("start_ts"), 1e18) - 5 if i + 1 < n else 1e18
+        out.append({
+            "events": [e for e in src["events"] if lo <= _f(e.get("ts_epoch"), 0) < hi],
+            "nas": [s for s in src["nas"] if lo <= _f(s.get("start"), 0) < hi],
+        })
+    return out
+
+
+def sync_connection_sessions(ctrl, data, now=None, force=False):
+    """Update connection_sessions from new inputs and return all persisted sessions (newest first)."""
+    now = float(now if now is not None else time.time())
+    data = data or {}
+    dc = ds = None
+    gaps = None
+    try:
+        gaps = ctrl.get_presence_gaps()
+    except Exception:
+        gaps = None
+    try:
+        ds = ctrl.get_daemon_status() or {}
+        dc = bool(ds.get("connected"))
+    except Exception:
+        dc, ds = None, None
+    stored = ctrl.list_connection_sessions()
+    src = _merge_sources(ctrl, data, gaps)
+    sig = _sources_sig(src, dc, ds)
+    if not force and stored and ctrl.get_session_sync_sig() == sig:
+        return [_refresh_live(r["payload"], now) for r in stored]
+
+    plans = src["plans"] if src.get("plans_known") else None
+    fresh = build_sessions(src["events"], src["nas"], src["marks"], dc, now=now, limit=None,
+                           daemon_status=ds, server_marks=_server_marks(src["nas"]),
+                           presence_gaps=src["gaps"], plans=plans)
+    fresh = [_jsonable(p) for p in fresh]
+
+    # match fresh sessions to stored ones by time overlap (1:1)
+    pairs = []
+    for fi, f in enumerate(fresh):
+        for si, r in enumerate(stored):
+            ov = _overlap(f, r["payload"])
+            if ov > 0:
+                pairs.append((ov, fi, si))
+    pairs.sort(key=lambda x: -x[0])
+    f2s, used_s = {}, set()
+    fresh_overlap_count = {}
+    stored_overlap_count = {}
+    for ov, fi, si in pairs:
+        fresh_overlap_count[fi] = fresh_overlap_count.get(fi, 0) + 1
+        stored_overlap_count[si] = stored_overlap_count.get(si, 0) + 1
+    for ov, fi, si in pairs:
+        if fi in f2s or si in used_s:
+            continue
+        f2s[fi] = si
+        used_s.add(si)
+
+    records = []
+    taken_ids = set(r["session_id"] for r in stored)
+    asc = sorted(range(len(fresh)), key=lambda i: _f(fresh[i].get("start_ts"), 0))
+    srcs = _assign_sources(src, [fresh[i] for i in asc])
+    src_by_idx = dict(zip(asc, srcs))
+    for fi, f in enumerate(fresh):
+        if fi in f2s:
+            r = stored[f2s[fi]]
+            payload = _merge_payload(r["payload"], f)
+            sid = r["session_id"]
+            # keep the stored id stable in the payload
+            payload = dict(payload)
+        elif fresh_overlap_count.get(fi, 0) > 1:
+            # a rebuilt session spanning several stored real sessions: keep the stored records
+            continue
+        else:
+            payload = dict(f)
+            sid = "s%d" % int(_f(f.get("start_ts"), 0))
+            base, k = sid, 1
+            while sid in taken_ids:
+                k += 1
+                sid = "%s-%d" % (base, k)
+        taken_ids.add(sid)
+        payload["session_id"] = sid
+        records.append(dict(session_id=sid, payload=payload, source=src_by_idx.get(fi) or {}))
+    if records:
+        ctrl.upsert_connection_sessions(records)
+    ctrl.set_session_sources(src)
+    ctrl.set_session_sync_sig(sig)
+    out = ctrl.list_connection_sessions()
+    return [_refresh_live(r["payload"], now) for r in out]
+
+
+def backfill_connection_sessions(ctrl, data=None, now=None):
+    """Materialize connection_sessions from ALL stored connectivity events + archived inputs."""
+    return sync_connection_sessions(ctrl, data or {}, now=now, force=True)
