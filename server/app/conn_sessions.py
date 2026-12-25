@@ -1367,6 +1367,44 @@ def _plan_pending_count(p):
     return n
 
 
+PENDING_EVENT_CATEGORIES = ("SavedClips", "SentryClips", "TrackClips", "RecentClips")
+
+
+def _pending_event_key(name):
+    """Event folder of a pending file: <Category>/<EventDir>, e.g. SentryClips/2026-12-25_00-31-10 or
+    RecentClips/RecentPick_2026-12-24_2355_2357. Files directly inside a category folder (loose RecentClips)
+    are grouped by that folder. Returns None when the path is not inside a known clip category."""
+    if not isinstance(name, str):
+        return None
+    parts = [x for x in name.replace("\\", "/").split("/") if x not in ("", ".")]
+    if len(parts) >= 3 and parts[-3] in PENDING_EVENT_CATEGORIES:
+        return parts[-3] + "/" + parts[-2]
+    if len(parts) == 2 and parts[0] in PENDING_EVENT_CATEGORIES:
+        return parts[0]
+    return None
+
+
+def _plan_pending_events(p):
+    """Distinct events among the files of a plan that still need data (kinds N/U), or None when the plan
+    has no usable path list or some pending file cannot be mapped to an event (never guess)."""
+    files = p.get("files") if isinstance(p, dict) else None
+    if not isinstance(files, (list, tuple)):
+        return None
+    events = set()
+    for e in files:
+        try:
+            name, kind = e[0], e[2]
+        except (IndexError, TypeError, KeyError):
+            return None
+        if kind not in ("N", "U"):
+            continue
+        k = _pending_event_key(name)
+        if k is None:
+            return None
+        events.add(k)
+    return len(events)
+
+
 def _attach_reported_plans(sessions, plans, now, gap):
     if not plans:
         return
@@ -1417,6 +1455,9 @@ def _apply_pending_report(s, res):
     res["pending_reported_files"] = cnt
     res["pending_reported_at"] = t
     res["pending_reports"] = len(rp)
+    ev_cnt = _plan_pending_events(p)
+    if ev_cnt is not None:
+        res["pending_reported_events"] = ev_cnt
     if tr.get("planned_files") is None and cnt > 0:
         tr["planned_files"] = cnt
     if cnt != 0 or int(tr.get("files") or 0) > 0:

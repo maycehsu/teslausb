@@ -3819,7 +3819,13 @@ def session_cards_html(sessions):
         d.append(_info_row("files", "green" if tstate == "files" else "grey", "傳輸", _session_files_txt(s)))
         if s.get("pending_reported"):
             pn = int(s.get("pending_reported_files") or 0)
-            ptxt = ("0 檔（無待傳檔案）" if pn == 0 else "%d 檔待傳" % pn)
+            evn = s.get("pending_reported_events")
+            if pn == 0:
+                ptxt = "0 檔（無待傳檔案）"
+            elif evn is not None:
+                ptxt = "%d 個事件、%d 個檔案待傳" % (int(evn), pn)
+            else:
+                ptxt = "%d 檔待傳" % pn
             if s.get("pending_reported_at"):
                 ptxt += " · %s 回報" % _hms(s["pending_reported_at"])
             d.append(_info_row("files", "green", "待傳清單", ptxt, "ok"))
@@ -4085,7 +4091,13 @@ def overview_html(data, days, n, ctrl=None):
     if sessions and sessions[0].get("pending_reported"):
         _pn = int(sessions[0].get("pending_reported_files") or 0)
         _pt = sessions[0].get("pending_reported_at")
-        pend_line = ("無待傳檔案" if _pn == 0 else "待傳 %d 檔（已取得清單）" % _pn)
+        _evn = sessions[0].get("pending_reported_events")
+        if _pn == 0:
+            pend_line = "無待傳檔案"
+        elif _evn is not None:
+            pend_line = "待傳 %d 個事件、%d 個檔案（已取得清單）" % (int(_evn), _pn)
+        else:
+            pend_line = "待傳 %d 檔（已取得清單）" % _pn
         if _pt:
             pend_line += " · " + time.strftime("%m/%d %H:%M", time.localtime(_pt))
     elif sessions and live and sessions[0].get("ongoing") and sessions[0].get("pending_reported") is False:
