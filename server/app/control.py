@@ -56,6 +56,31 @@ def validate_event_ref(category, event_id):
     return category, event_id
 
 
+
+FUTURE_TS_TOLERANCE_SEC = 300.0
+
+
+def _correct_future_ts(ts_epoch, received_at, meta_in=None):
+    """Return ts_epoch unless it is more than FUTURE_TS_TOLERANCE_SEC ahead of received_at; then use the
+    Pi's pre-shift orig_ts_epoch when that one is sane, otherwise received_at."""
+    try:
+        ts_epoch = float(ts_epoch)
+        received_at = float(received_at)
+    except (TypeError, ValueError):
+        return ts_epoch
+    if ts_epoch <= received_at + FUTURE_TS_TOLERANCE_SEC:
+        return ts_epoch
+    orig = None
+    if isinstance(meta_in, dict) and meta_in.get("orig_ts_epoch") is not None:
+        try:
+            orig = float(meta_in.get("orig_ts_epoch"))
+        except (TypeError, ValueError):
+            orig = None
+    if orig is not None and 0 < orig <= received_at + FUTURE_TS_TOLERANCE_SEC:
+        return orig
+    return received_at
+
+
 class ControlStore:
     def __init__(self, state_dir, on_change=None):
         self.state_dir = state_dir
@@ -891,9 +916,20 @@ class ControlStore:
                     ts_epoch = float(ev.get("ts_epoch")) if ev.get("ts_epoch") is not None else now
                 except (TypeError, ValueError):
                     ts_epoch = now
+                # A Pi event cannot legitimately be stamped in the future relative to when the Server
+                # receives it (buffered offline events are older). The Pi clock-jump correction used to
+                # mistake suspend/resume for an NTP step and pushed post-wake events (e.g. sentry_on)
+                # hours into the future, pinning old sessions as the newest. Undo such a shift.
+                fixed = _correct_future_ts(ts_epoch, now, ev.get("meta"))
+                corrected = fixed != ts_epoch
+                ts_epoch = fixed
                 ts_str = str(ev.get("timestamp") or "").strip()[:40]
-                if not ts_str:
+                if not ts_str or corrected:
                     ts_str = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts_epoch))
+                if corrected:
+                    meta_c = dict(ev.get("meta")) if isinstance(ev.get("meta"), dict) else {}
+                    meta_c["server_ts_corrected"] = True
+                    ev = dict(ev, meta=meta_c)
                 event_id = str(ev.get("id") or "").strip()[:120]
                 if not event_id:
                     event_id = "srv-%d-%d-%s" % (int(ts_epoch * 1000), seq or idx, uuid.uuid4().hex[:8])

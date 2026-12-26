@@ -444,9 +444,12 @@ def clip_key(name):
 
 
 def event_key(name):
-    """Event folder (SavedClips/<ts>, SentryClips/<ts>, ...) or None for RecentClips and other folders."""
+    """Event folder (SavedClips/<ts>, SentryClips/<ts>, ...) or a picked RecentClips/RecentPick_<...> folder;
+    None for loose RecentClips files and other folders."""
     parts = name.replace("\\", "/").split("/")
     if len(parts) >= 3 and parts[-3] in EVENT_KINDS:
+        return "/".join(parts[-3:-1])
+    if len(parts) >= 3 and parts[-3] == "RecentClips" and parts[-2].startswith("RecentPick_"):
         return "/".join(parts[-3:-1])
     return None
 

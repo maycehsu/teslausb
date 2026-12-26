@@ -161,11 +161,10 @@ class ConnectivityDaemonTest(unittest.TestCase):
             # Second push sends 0 because acked_seq advanced
             self.assertEqual(self.dm.push_connectivity_events(), 0)
 
-            # Simulate acked_seq reset (e.g. crash before ack write) -> server deduplicates!
-            st = self.dm._read_conn_state()
-            st["acked_seq"] = 0
-            self.dm._write_conn_state(st)
-            self.assertEqual(self.dm.push_connectivity_events(), 5)
+            # Acknowledged events are pruned from the local ring buffer after the successful push
+            self.assertEqual(self.dm.read_connectivity_events(since_seq=0), [])
+            # Server-side dedup by event id still protects against re-delivery (e.g. crash before ack write)
+            self.assertEqual(self.dm.push_connectivity_events(), 0)
 
             # Query server API to confirm exact count (no duplicates) and Tailscale heartbeat fields
             req = urllib.request.Request(

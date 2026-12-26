@@ -859,6 +859,17 @@ class WifiApManager(object):
         return out
 
 
+def _reference_clock():
+    """Monotonic seconds that keep advancing while the system is suspended (CLOCK_BOOTTIME on Linux)."""
+    bt = getattr(time, "CLOCK_BOOTTIME", None)
+    if bt is not None:
+        try:
+            return time.clock_gettime(bt)
+        except (OSError, ValueError):
+            pass
+    return time.monotonic()
+
+
 class DaemonController:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -2020,9 +2031,13 @@ class DaemonController:
         Events recorded before the step carry the stale clock; shifting them by the jump puts them on
         the corrected timeline so the server matches them to the right session. Returns the jump in
         seconds (0 when none).
+
+        The reference clock is CLOCK_BOOTTIME (includes suspend time) where available: with plain
+        CLOCK_MONOTONIC a suspend/resume looked like a huge forward clock jump and shifted events
+        recorded after wake (e.g. sentry_on) into the future.
         """
         wall = float(now) if now is not None else time.time()
-        m = float(mono) if mono is not None else time.monotonic()
+        m = float(mono) if mono is not None else _reference_clock()
         if self._clk_wall is None:
             self._clk_wall, self._clk_mono = wall, m
             return 0.0
@@ -2230,6 +2245,37 @@ class DaemonController:
                 return []
             return out
 
+    def _prune_acked_conn_events(self, acked):
+        """Drop acknowledged events (seq <= acked) from connectivity_events.jsonl so it only keeps
+        unsent events. Caller holds self._conn_lock; the cross-process file lock is taken here."""
+        with self._conn_file_lock():
+            if not os.path.isfile(self.conn_events_file):
+                return 0
+            keep = []
+            removed = 0
+            try:
+                with open(self.conn_events_file, "r", encoding="utf-8") as f:
+                    for raw in f:
+                        line = raw.strip()
+                        if not line:
+                            continue
+                        try:
+                            ev = json.loads(line)
+                            seq = int(ev.get("seq", 0)) if isinstance(ev, dict) else 0
+                        except (ValueError, TypeError):
+                            keep.append(line + "\n")   # keep unparsable lines untouched
+                            continue
+                        if seq <= int(acked):
+                            removed += 1
+                            continue
+                        keep.append(line + "\n")
+                if removed:
+                    atomic_write_text(self.conn_events_file, "".join(keep))
+            except OSError as e:
+                LOG.debug("Could not prune acknowledged connectivity events: %s", e)
+                return 0
+            return removed
+
     def push_connectivity_events(self):
         """Sync unsent structured connectivity events to POST /api/v1/daemon/connectivity-logs."""
         if not self.cfg["server_url"] or not os.path.isfile(self.conn_events_file):
@@ -2257,6 +2303,7 @@ class DaemonController:
                         if new_acked > cur_st["acked_seq"]:
                             cur_st["acked_seq"] = new_acked
                             self._write_conn_state(cur_st)
+                        self._prune_acked_conn_events(cur_st["acked_seq"])
                     pushed += len(batch)
                     if len(batch) < CONN_PUSH_BATCH:
                         break

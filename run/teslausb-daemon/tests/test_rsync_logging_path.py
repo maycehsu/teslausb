@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 DAEMON_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, DAEMON_DIR)
@@ -117,3 +118,37 @@ class DaemonBufferTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SuspendClockTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="teslausb-suspend-")
+        cfg = DM.load_config()
+        cfg["state_dir"] = os.path.join(self.tmp, "st")
+        cfg["run_dir"] = os.path.join(self.tmp, "run")
+        cfg["server_url"] = ""
+        self.c = DM.DaemonController(cfg)
+
+    def test_reference_clock_prefers_boottime(self):
+        self.assertGreater(DM._reference_clock(), 0)
+        if hasattr(DM.time, "CLOCK_BOOTTIME"):
+            self.assertGreaterEqual(DM._reference_clock() + 1, DM.time.clock_gettime(DM.time.CLOCK_BOOTTIME) - 1)
+
+    def test_suspend_resume_is_not_a_clock_jump(self):
+        # Across suspend CLOCK_BOOTTIME advances with the wall clock, so no jump is detected and a
+        # sentry_on recorded right after wake keeps its (correct) timestamp.
+        with mock.patch.object(DM, "_reference_clock") as rc, mock.patch.object(DM.time, "time") as wt:
+            wt.return_value = 10000.0; rc.return_value = 500.0
+            self.assertEqual(self.c.check_clock_jump(), 0.0)
+            self.c.record_sentry_result("on", "ok")
+            wt.return_value = 10000.0 + 37163.0 + 30; rc.return_value = 500.0 + 37163.0 + 30
+            self.assertEqual(self.c.check_clock_jump(), 0.0)
+        ev = [e for e in self.c.read_connectivity_events() if e["step"] == "sentry_on"][-1]
+        self.assertNotIn("clock_shift_sec", ev["meta"])
+
+    def test_real_ntp_step_still_detected(self):
+        with mock.patch.object(DM, "_reference_clock") as rc, mock.patch.object(DM.time, "time") as wt:
+            wt.return_value = 10000.0; rc.return_value = 500.0
+            self.assertEqual(self.c.check_clock_jump(), 0.0)
+            wt.return_value = 10010.0 + 1200; rc.return_value = 510.0
+            self.assertAlmostEqual(self.c.check_clock_jump(), 1200.0)
