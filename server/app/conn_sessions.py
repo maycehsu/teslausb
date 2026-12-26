@@ -1711,8 +1711,168 @@ def _merge_payload(old, new):
     return base
 
 
+
+def _session_activity_end(p):
+    end = _f(p.get("end_ts"), None)
+    last = _f(p.get("last_ts"), None)
+    start = _f(p.get("start_ts"), 0.0)
+    vals = [v for v in (end, last) if v is not None]
+    return max(vals) if vals else start
+
+
+def _close_stale_payload(p, end_ts, now):
+    """Mark one persisted session ended and clear live-only flags."""
+    p = dict(p)
+    start = _f(p.get("start_ts"), end_ts)
+    end_ts = max(start, float(end_ts))
+    p["ongoing"] = False
+    p["end_ts"] = end_ts
+    last = _f(p.get("last_ts"), None)
+    if last is None or last > end_ts + 1:
+        p["last_ts"] = end_ts
+    p["duration_sec"] = max(0, int(round(end_ts - start)))
+    w0 = _f(p.get("wifi_start_ts"), start)
+    w_end = _f(p.get("disconnect_ts"), None)
+    if w_end is None or w_end < w0:
+        w_end = _f(p.get("wifi_end_ts"), None)
+    if w_end is None or w_end < w0:
+        w_end = end_ts
+    if end_ts >= w0:
+        w_end = min(max(w0, w_end), end_ts)
+    else:
+        w_end = max(w0, w_end)
+    p["wifi_ongoing"] = False
+    p["wifi_end_ts"] = w_end
+    p["wifi_duration_sec"] = max(0, int(round(w_end - w0)))
+    if p.get("transfer_ongoing") and p.get("transfer_start_ts") is not None and p.get("transfer_end_ts") is None:
+        p["transfer_end_ts"] = end_ts
+        p["transfer_duration_sec"] = max(0, int(round(end_ts - _f(p.get("transfer_start_ts"), end_ts))))
+        if p.get("transfer_span_state") == "running":
+            p["transfer_span_state"] = "done"
+    p["transfer_ongoing"] = False
+    if p.get("disconnect_reason_code") == "online" or p.get("disconnect_reason") == "仍在線":
+        p["disconnect_reason_code"] = "ended"
+        p["disconnect_reason"] = DISC_ZH["ended"]
+        p["disconnect_source"] = p.get("disconnect_source") or "server"
+        if p.get("disconnect_ts") is None:
+            p["disconnect_ts"] = end_ts
+    if p.get("end_reason_code") == "ongoing" or p.get("end_reason") == "連線中":
+        p["end_reason"] = "已結束"
+        p["end_reason_code"] = "ended"
+        p["end_reason_kind"] = "off"
+    tr = p.get("transfer") or {}
+    files = int(tr.get("files") or 0)
+    if p.get("outcome") == "live" or p.get("status_title") in ("傳輸中", "連線中"):
+        if p.get("failed_stage"):
+            pass
+        elif files > 0:
+            p.update({"outcome": "success", "status_title": "傳輸完成", "status_kind": "ok"})
+        elif tr.get("summary") == "無檔案待傳" or (p.get("nas") or {}).get("status") == "ok":
+            p.update({"outcome": "success", "status_title": "無檔案待傳", "status_kind": "ok"})
+        else:
+            p.update({"outcome": "ended", "status_title": "已結束", "status_kind": "off"})
+    spans = p.get("stage_spans")
+    if isinstance(spans, dict):
+        spans = dict((k, dict(v) if isinstance(v, dict) else v) for k, v in spans.items())
+        for v in spans.values():
+            if not isinstance(v, dict):
+                continue
+            v["ongoing"] = False
+            segs = []
+            for seg in v.get("segments") or []:
+                if isinstance(seg, (list, tuple)) and len(seg) == 2:
+                    a = _f(seg[0], start)
+                    b = _f(seg[1], end_ts)
+                    segs.append([a, min(b, max(a, end_ts))])
+                else:
+                    segs.append(seg)
+            v["segments"] = segs
+        p["stage_spans"] = spans
+    tl_end = _f(p.get("timeline_end_ts"), None)
+    if tl_end is None or tl_end > end_ts + 1:
+        p["timeline_end_ts"] = max(start, end_ts)
+    return p
+
+
+def _enforce_closed_sessions(payloads, daemon_connected, now):
+    """Single-Pi invariant: only the newest session may stay live, and only while the daemon is online.
+
+    Sync keeps stored sessions that a later rebuild no longer produces, so an earlier session can
+    remain ongoing / wifi_ongoing after newer sessions have started and ended. An ended session
+    must not keep wifi_ongoing or transfer_ongoing either.
+    Returns (payloads, changed ids).
+    """
+    items = [dict(p) for p in payloads]
+    if not items:
+        return items, set()
+    order = sorted(range(len(items)), key=lambda i: (
+        _f(items[i].get("start_ts"), 0), str(items[i].get("session_id") or items[i].get("id") or "")))
+    newest = order[-1]
+    changed = set()
+    for pos, i in enumerate(order):
+        p = items[i]
+        start = _f(p.get("start_ts"), 0.0)
+        activity_end = _session_activity_end(p)
+        later_start = None
+        for j in order[pos + 1:]:
+            st = _f(items[j].get("start_ts"), 0.0)
+            if st > start + 2 and st > activity_end + 2:
+                later_start = st
+                break
+        superseded = later_start is not None
+        ongoing = bool(p.get("ongoing"))
+        open_end = p.get("end_ts") is None
+        wifi_on = bool(p.get("wifi_ongoing"))
+        tr_on = bool(p.get("transfer_ongoing"))
+        live_title = p.get("status_title") in ("傳輸中", "連線中") or p.get("outcome") == "live"
+        close = False
+        if superseded and (ongoing or open_end or wifi_on or tr_on or live_title):
+            close = True
+        elif i == newest and daemon_connected is False and (ongoing or open_end):
+            close = True
+        elif (not ongoing) and (wifi_on or tr_on or (live_title and not open_end)):
+            close = True
+        if not close:
+            continue
+        end_ts = _f(p.get("end_ts"), None)
+        if end_ts is None:
+            end_ts = _f(p.get("last_ts"), start)
+        if later_start is not None and end_ts > later_start:
+            end_ts = later_start
+        if end_ts < start:
+            end_ts = start
+        fixed = _close_stale_payload(p, end_ts, now)
+        sid = fixed.get("session_id") or fixed.get("id")
+        items[i] = fixed
+        if sid:
+            changed.add(sid)
+    return items, changed
+
+
+def _persist_closed_sessions(ctrl, payloads, changed):
+    if not changed or ctrl is None or not hasattr(ctrl, "upsert_connection_sessions"):
+        return
+    stored = dict((r["session_id"], r) for r in ctrl.list_connection_sessions())
+    records = []
+    for p in payloads:
+        sid = p.get("session_id") or p.get("id")
+        if sid not in changed or sid not in stored:
+            continue
+        p = dict(p)
+        p["session_id"] = sid
+        records.append(dict(session_id=sid, payload=p, source=stored[sid].get("source") or {}))
+    if records:
+        ctrl.upsert_connection_sessions(records)
+
+
 def _refresh_live(p, now):
     p = dict(p)
+    if not p.get("ongoing"):
+        # An ended session is never still connecting or transferring.
+        if p.get("wifi_ongoing"):
+            p["wifi_ongoing"] = False
+        if p.get("transfer_ongoing"):
+            p["transfer_ongoing"] = False
     if p.get("ongoing"):
         st = _f(p.get("start_ts"), now)
         p["duration_sec"] = max(0, int(round(now - st)))
@@ -1770,6 +1930,36 @@ def _fast_inputs_sig(meta, data, dc, ds):
     return hashlib.sha1(blob.encode("utf-8")).hexdigest()
 
 
+
+def _reconcile_stored_sessions(ctrl, daemon_connected, now):
+    """Close stale live flags in connection_sessions and persist the corrections."""
+    if ctrl is None or not hasattr(ctrl, "list_connection_sessions"):
+        return
+    conn = getattr(ctrl, "_conn", None)
+    lock = getattr(ctrl, "_lock", None)
+    if conn is not None:
+        sql = 'SELECT 1 FROM connection_sessions WHERE is_active=1 OR end_ts IS NULL OR summary_json LIKE \'%"ongoing": true%\' OR summary_json LIKE \'%"wifi_ongoing": true%\' OR summary_json LIKE \'%"transfer_ongoing": true%\' OR payload_json LIKE \'%"ongoing": true%\' OR payload_json LIKE \'%"wifi_ongoing": true%\' OR payload_json LIKE \'%"transfer_ongoing": true%\' OR summary_json LIKE \'%"outcome": "live"%\' OR summary_json LIKE \'%"status_title": "傳輸中"%\' OR summary_json LIKE \'%"status_title": "連線中"%\' LIMIT 1'
+        try:
+            if lock is not None:
+                with lock:
+                    hit = conn.execute(sql).fetchone()
+            else:
+                hit = conn.execute(sql).fetchone()
+        except Exception:
+            hit = True
+        if not hit:
+            return
+    rows = ctrl.list_connection_sessions()
+    payloads = []
+    for r in rows:
+        item = dict(r["payload"])
+        item["session_id"] = r["session_id"]
+        payloads.append(item)
+    fixed, changed = _enforce_closed_sessions(payloads, daemon_connected, now)
+    if changed:
+        _persist_closed_sessions(ctrl, fixed, changed)
+
+
 def sync_connection_sessions(ctrl, data, now=None, force=False, summary_only=False, limit=None):
     """Update connection_sessions from new inputs and return persisted sessions (newest first)."""
     now = float(now if now is not None else time.time())
@@ -1789,6 +1979,7 @@ def sync_connection_sessions(ctrl, data, now=None, force=False, summary_only=Fal
         and hasattr(ctrl, "get_session_fast_sig")
         and ctrl.get_session_fast_sig() == fast_sig
     ):
+        _reconcile_stored_sessions(ctrl, dc, now)
         if summary_only and hasattr(ctrl, "list_connection_session_summaries"):
             rows = ctrl.list_connection_session_summaries(limit=limit)
             return [_refresh_live(r["summary"], now) for r in rows]
@@ -1805,9 +1996,11 @@ def sync_connection_sessions(ctrl, data, now=None, force=False, summary_only=Fal
     if not force and stored and ctrl.get_session_sync_sig() == sig:
         if fast_sig is not None and hasattr(ctrl, "set_session_fast_sig"):
             ctrl.set_session_fast_sig(fast_sig)
+        _reconcile_stored_sessions(ctrl, dc, now)
         if summary_only and hasattr(ctrl, "list_connection_session_summaries"):
             rows = ctrl.list_connection_session_summaries(limit=limit)
             return [_refresh_live(r["summary"], now) for r in rows]
+        stored = ctrl.list_connection_sessions()
         out = [_refresh_live(r["payload"], now) for r in stored]
         return out[:limit] if limit else out
 
@@ -1869,6 +2062,7 @@ def sync_connection_sessions(ctrl, data, now=None, force=False, summary_only=Fal
     if hasattr(ctrl, "get_session_inputs_meta") and hasattr(ctrl, "set_session_fast_sig"):
         meta_after = ctrl.get_session_inputs_meta()
         ctrl.set_session_fast_sig(_fast_inputs_sig(meta_after, data, dc, ds))
+    _reconcile_stored_sessions(ctrl, dc, now)
     if summary_only and hasattr(ctrl, "list_connection_session_summaries"):
         rows = ctrl.list_connection_session_summaries(limit=limit)
         return [_refresh_live(r["summary"], now) for r in rows]
