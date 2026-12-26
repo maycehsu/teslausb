@@ -75,7 +75,8 @@ class ServerWordingTest(unittest.TestCase):
         self.assertGreaterEqual(checked, 5)
         _, home = self.get("/web/partial/overview")
         self.assertIn("Pi Zero 2 W · Server", home)
-        self.assertIn("<span class='lk-t'>Server</span>", home)
+        self.assertIn("Pi Zero 2 W · Server", home)
+        self.assertNotIn("lk-t", home)
 
     def test_host_disk_size_not_displayed(self):
         old = os.environ.get("ARCHIVE_QUOTA_GB")

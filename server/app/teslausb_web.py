@@ -2555,7 +2555,7 @@ function ovTogglePause(b){
 """
 
 HELP_OVERVIEW = (
-    "<h3>狀態</h3><p>Pi：Pi 上的 daemon 是否持續回報。Tailscale：由 Tailscale 自身狀態判斷 Pi 是否在線。Server：Pi 最近一次是否成功連上 Server。</p>"
+    "<h3>狀態</h3><p><b>Pi 已上線</b>：Pi 上的 daemon 目前已連上 Server（代表 Wi-Fi、Tailscale 與 Server 連線都正常）。<b>Pi 離線</b>：daemon 目前沒有連上 Server；連不上期間各階段的狀態與錯誤由 Pi 記錄，下次連線時回報，可在「診斷」查看。</p>"
     "<h3>暫停 / 恢復</h3><p>暫停後，Pi 下次連線也不會上傳，直到按「恢復」。立即中斷與重啟在「設定 → 上傳控制」。</p>"
     "<h3>傳輸</h3><p>速度與進度由 Server 直接量測並即時推送；斷線時自動重連，備援每 3–10 秒輪詢。</p>"
     "<h3>統計定義</h3><p>平均速度 = 上傳位元組 ÷ 實際傳資料的 rsync 連線時間；1 MB = 1048576 bytes。檔案數與資料量只算完整傳完的檔案。"
@@ -4195,10 +4195,10 @@ def overview_html(data, days, n, ctrl=None):
     if host:
         chips.append("<span class='chip2'>%s</span>" % esc(host))
     if live:
-        state = "<span class='opill'><i></i>線上</span>"
+        state = "<span class='opill' id='pi-online' data-online='1'><i></i>Pi 已上線</span>"
         dur = ("回報 %s" % ago(last)) if last else ""
     else:
-        state = "<span class='opill off'><i></i>離線</span>"
+        state = "<span class='opill off' id='pi-online' data-online='0'><i></i>Pi 離線</span>"
         dur = ("最後回報 %s" % ago(last)) if last else ""
     pend_line = ""
     if sessions and sessions[0].get("pending_reported"):
@@ -4223,10 +4223,6 @@ def overview_html(data, days, n, ctrl=None):
     if ctrl is not None:
         btn = restart_transfer_button_html(ctrl, data, sessions=sessions) + btn
     rt_msg = "<div class='rt-msg' hidden></div>" if ctrl is not None else ""
-    links = []
-    for label, val in (("Pi", pi), ("Tailscale", ts), ("Server", nas)):
-        links.append("<a class='lk %s' href='/diagnostics'><i></i><span class='lk-t'>%s</span><span class='lk-s'>%s</span></a>" % (
-            _tri(val), label, _tri_txt(val, "已連線" if label == "Server" else "線上", "未連線" if label == "Server" else "離線")))
     # KPI 1: quota
     k1v, k1l = "—", "儲存配額使用率"
     try:
@@ -4272,7 +4268,7 @@ def overview_html(data, days, n, ctrl=None):
         "<div class='hero-mid'><div class='hero-state'>%s<span class='hero-dur'>%s</span></div><div class='hero-acts'>%s</div></div>"
         "%s"
         "%s"
-        "<div class='links3'>%s</div><hr>"
+        "<hr>"
         "<div class='kpi3'>"
         "<div><span class='ki ib blue'>%s</span><div class='kv'>%s</div><div class='kl'>%s</div></div>"
         "<div><span class='ki ib green'>%s</span><div class='kv'>%s</div><div class='kl'>%s</div></div>"
@@ -4280,7 +4276,6 @@ def overview_html(data, days, n, ctrl=None):
         "</div></div>" % (
             "".join(chips), state, esc(dur), btn, rt_msg,
             ("<div class='hero-pending muted' style='font-size:13px;margin-top:6px'>%s</div>" % esc(pend_line)) if pend_line else "",
-            "".join(links),
             _isvg(GI["disk"]), k1v, esc(k1l),
             _isvg(GI["video"]), k2v, esc(k2l),
             _isvg(GI["wifi"]), k3v, esc(k3l)))

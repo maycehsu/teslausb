@@ -168,12 +168,19 @@ class PwaDashboardTest(unittest.TestCase):
         self.assertEqual(self.req("GET", "/api/manage/list")[0], 404)
         self.assertEqual(self.req("POST", "/api/manage/do", {"action": "delete"})[0], 404)
 
-    def _pills(self, html):
+    def _pi_status(self, html):
         import re
-        out = {}
-        for label, txt in re.findall(r"<span class='lk-t'>(Pi|Tailscale|Server)</span><span class='lk-s'>([^<]*)</span>", html):
-            out[label] = txt
-        return out
+        m = re.findall(r"<span class='opill( off)?' id='pi-online' data-online='([01])'><i></i>([^<]*)</span>", html)
+        self.assertEqual(len(m), 1, m)
+        off, flag, txt = m[0]
+        return txt, flag
+
+    def _assert_no_link_strip(self, html, path=""):
+        # The overview no longer shows separate Pi / Tailscale / Server status cells.
+        for bad in ("class='links3'", "class='lk ", "lk-t", "lk-s", "class='strip'", "class='dots'"):
+            self.assertNotIn(bad, html, (path, bad))
+        for label in ("Pi", "Tailscale", "Server"):
+            self.assertNotIn("<span class='lk-t'>%s</span>" % label, html, (path, label))
 
     def _history(self):
         now = time.time()
@@ -195,7 +202,8 @@ class PwaDashboardTest(unittest.TestCase):
         self.assertTrue(c.get_daemon_status()["tailscale_online"])
         for path in ("/web/partial/overview", "/fragment/overview"):
             html = self.req("GET", path)[2].decode()
-            self.assertEqual(self._pills(html), {"Pi": "離線", "Tailscale": "離線", "Server": "未連線"}, path)
+            self.assertEqual(self._pi_status(html), ("Pi 離線", "0"), path)
+            self._assert_no_link_strip(html, path)
             strip = html.split("<div class='hero'>", 1)[1].split("<div id='livepanel'>", 1)[0]
             self.assertNotIn("OldWifi", strip, path)
             self.assertNotIn("teslausb-test", strip, path)
@@ -207,12 +215,47 @@ class PwaDashboardTest(unittest.TestCase):
         c.update_heartbeat({"daemon_version": "t", "current_ssid": "LiveWifi", "tailscale_online": True})
         self.assertTrue(c.get_daemon_status()["connected"])
         html = self.req("GET", "/web/partial/overview")[2].decode()
-        self.assertEqual(self._pills(html), {"Pi": "線上", "Tailscale": "線上", "Server": "已連線"})
+        self.assertEqual(self._pi_status(html), ("Pi 已上線", "1"))
+        self._assert_no_link_strip(html)
         self.assertIn("LiveWifi", html)
-        # connected daemon reporting Tailscale offline -> Tailscale pill offline, Pi/NAS still live
+        # connected daemon reporting Tailscale offline -> still a single "Pi 已上線" (daemon reached the Server)
         c.update_heartbeat({"tailscale_online": False})
         html = self.req("GET", "/web/partial/overview")[2].decode()
-        self.assertEqual(self._pills(html), {"Pi": "線上", "Tailscale": "離線", "Server": "已連線"})
+        self.assertEqual(self._pi_status(html), ("Pi 已上線", "1"))
+        self._assert_no_link_strip(html)
+
+    def test_overview_single_pi_online_status_only(self):
+        """Overview shows exactly one Pi online/offline status driven by the daemon connection to the Server."""
+        c = self.srv.control
+        # never connected -> offline
+        html = self.req("GET", "/web/partial/overview")[2].decode()
+        self.assertEqual(self._pi_status(html), ("Pi 離線", "0"))
+        self._assert_no_link_strip(html)
+        # daemon connected -> online
+        c.update_heartbeat({"daemon_version": "t", "current_ssid": "LiveWifi", "tailscale_online": True})
+        for path in ("/web/partial/overview", "/fragment/overview"):
+            html = self.req("GET", path)[2].decode()
+            self.assertEqual(self._pi_status(html), ("Pi 已上線", "1"), path)
+            self._assert_no_link_strip(html, path)
+            self.assertNotIn("Pi 離線", html, path)
+        # daemon disconnected -> offline
+        with c._lock:
+            cur = c._kv_get("daemon_presence")
+            cur["last_seen"] = time.time() - 3600
+            c._kv_set("daemon_presence", cur)
+            c._conn.commit()
+        self.assertFalse(c.get_daemon_status()["connected"])
+        for path in ("/web/partial/overview", "/fragment/overview"):
+            html = self.req("GET", path)[2].decode()
+            self.assertEqual(self._pi_status(html), ("Pi 離線", "0"), path)
+            self._assert_no_link_strip(html, path)
+            self.assertNotIn("Pi 已上線", html, path)
+        # shell keeps background loading; diagnostics keeps the multi-stage Pi state details
+        shell = self.req("GET", "/")[2].decode()
+        self.assertIn("/web/partial/overview", shell)
+        diag = self.req("GET", "/web/partial/diagnostics")[2].decode()
+        self.assertIn("id='pistate'", diag)
+        self.assertIn("Pi daemon", diag)
 
     def test_archive_quota(self):
         import manage as MG
