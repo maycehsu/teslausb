@@ -104,7 +104,8 @@ class PerfAndFastPathTest(unittest.TestCase):
             ov_data = dict(self.data, daily={}, error=None, online=False, origin="test", ts_meta={}, live=None)
             html = WEB.overview_html(ov_data, 14, 20, ctrl=self.ctrl)
             self.assertEqual(calls["payloads"], 0)
-            self.assertEqual(calls["summaries"], [8])
+            # 8 for the hero / latest session, then up to 60 summaries so 最近活動 can skip 無檔案待傳
+            self.assertEqual(calls["summaries"], [8, 60])
             self.assertIn("12 段連線", html)
         finally:
             self.ctrl.list_connection_sessions = orig_list

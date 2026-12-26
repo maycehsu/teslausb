@@ -47,9 +47,13 @@ class OverviewDiagnosticsSyncTest(PwaDashboardTest):
             dg = self.req("GET", "/web/partial/diagnostics")[2].decode()
         minis = re.findall(r"<a class='mini'[^>]*>.*?</a>", ov, re.S)
         cards = [c for c in re.split(r"(?=<div class='scard)", dg) if c.startswith("<div class='scard'")]
-        self.assertEqual(len(minis), len(SESSIONS))
+        # 最近活動 hides 無檔案待傳 sessions (same rule as /diagnostics 隱藏無待傳)
+        shown = [s for s in SESSIONS if not WEB.is_no_pending_session(s)]
+        self.assertEqual(len(minis), len(shown))
+        self.assertLess(len(shown), len(SESSIONS))
         self.assertGreaterEqual(len(cards), len(SESSIONS))
-        for s, mini, card in zip(SESSIONS, minis, cards):
+        cards = [c for s, c in zip(SESSIONS, cards) if s in shown]
+        for s, mini, card in zip(shown, minis, cards):
             m_status = re.search(r"<div class='ms ([^']*)'>(.*?)</div>", mini, re.S)
             c_title = re.search(r"<div class='rc-title'>(.*?)</div>", card, re.S)
             self.assertEqual(html.unescape(m_status.group(2)), html.unescape(c_title.group(1)))

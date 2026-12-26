@@ -539,6 +539,29 @@ def _rsync_fail_info(e):
     return kind, text[:300]
 
 
+def _planned_transfer_complete(res):
+    """True when the Pi's upload plan finished: every planned file was transferred."""
+    tr = res.get("transfer") or {}
+    planned = int(tr.get("planned_files") or 0)
+    if planned <= 0:
+        return False
+    done = int(tr.get("planned_done_files") or 0)
+    files = int(tr.get("files") or 0)
+    return done >= planned or files >= planned
+
+
+def _rsync_recovered_after_fail(s, res):
+    """A mid-session rsync_fail that was followed by success: a later rsync_ok, or the whole plan transferred."""
+    evs = s["events"]
+    fails = [e for e in evs if e.get("step") == "rsync_fail"]
+    if not fails:
+        return False
+    tf = _f(fails[-1].get("ts_epoch"), 0)
+    if any(e.get("step") == "rsync_ok" and _f(e.get("ts_epoch"), 0) > tf for e in evs):
+        return True
+    return _planned_transfer_complete(res)
+
+
 def _apply_rsync_and_pending(s, res, is_last, daemon_connected):
     """rsync (SSH) failures decide the session result; an unfinished push with no known cause is 'pending'.
 
@@ -552,7 +575,8 @@ def _apply_rsync_and_pending(s, res, is_last, daemon_connected):
     if fails:
         last_fail = fails[-1]
         tf = _f(last_fail.get("ts_epoch"), 0)
-        recovered = any(e.get("step") == "rsync_ok" and _f(e.get("ts_epoch"), 0) > tf for e in evs)
+        recovered = any(e.get("step") == "rsync_ok" and _f(e.get("ts_epoch"), 0) > tf for e in evs) \
+            or _planned_transfer_complete(res)
         if not recovered:
             kind, text = _rsync_fail_info(last_fail)
             title = "rsync 連線失敗" if (kind == "connect" and files == 0) else "rsync 傳輸失敗"
@@ -560,6 +584,13 @@ def _apply_rsync_and_pending(s, res, is_last, daemon_connected):
                         "failed_stage": "rsync", "failed_stage_label": "rsync (SSH)",
                         "failure_reason": text, "pending_reason": False})
             return
+        # Retry (or the rest of the plan) finished the transfer: the earlier rsync_fail stays in the
+        # timeline, but it did not prevent the transfer, so the session is not a failure.
+        if not res.get("ongoing") and res.get("outcome") in ("failed", "pending", "ended"):
+            res.update({"outcome": "success",
+                        "status_title": "傳輸完成" if files > 0 else "無檔案待傳",
+                        "status_kind": "ok", "failed_stage": None, "failed_stage_label": None,
+                        "failure_reason": None, "pending_reason": False})
     if res.get("ongoing") or res.get("outcome") == "failed":
         return
     smarks = sorted(s.get("smarks") or [])
@@ -949,7 +980,9 @@ def _transfer_span(s, res, now):
         t1 = last_fail
     elif ends_ok and outcome == "success":
         t1 = max(ends_ok)
-    state = "failed" if (outcome in ("failed", "pending") or (last_fail is not None and (last_ok is None or last_fail > last_ok))) else "done"
+    recovered = last_fail is not None and (last_ok is None or last_fail > last_ok) and outcome == "success" \
+        and _rsync_recovered_after_fail(s, res)
+    state = "failed" if (outcome in ("failed", "pending") or (last_fail is not None and (last_ok is None or last_fail > last_ok) and not recovered)) else "done"
     return t0, max(t0, t1), False, state
 
 

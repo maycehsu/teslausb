@@ -4288,20 +4288,28 @@ def overview_html(data, days, n, ctrl=None):
         h.append("<div id='livepanel'>%s</div>" % live_card(v, data))
     else:
         h.append("<div id='livepanel' hidden>%s</div>" % live_card(v, data))
-    # recent activity (mini cards of connection sessions)
+    # recent activity (mini cards of connection sessions), hiding 無檔案待傳 sessions like
+    # the default 隱藏無待傳 filter on /diagnostics
+    recent_pool = sessions
+    if len(sessions) >= 8:
+        more = _session_summaries_safe(data, ctrl, limit=60)
+        if len(more) > len(recent_pool):
+            recent_pool = more
+    recent = [s for s in recent_pool if not is_no_pending_session(s)][:8]
     minis = []
-    for s in sessions[:8]:
+    for s in recent:
         title, kind, outcome = session_status(s)
         dur = duration_pills_txt(s)
         minis.append("<a class='mini' href='/diagnostics' data-outcome='%s'><div class='mt'>%s</div><div class='mv'>%s</div>%s<div class='ms %s'>%s</div></a>" % (
             esc(outcome), esc(_full_range(s)), esc(_session_files_txt(s)),
             ("<div class='mt'>%s</div>" % esc(dur)) if dur else "", esc(kind), esc(title)))
-    if not minis:
+    if not minis and not recent_pool:
         for s in reversed(data["sessions"][-8:]):
             minis.append("<a class='mini' href='/diagnostics'><div class='mt'>%s</div><div class='mv'>%s</div><div class='ms'>%d 檔</div></a>" % (
                 esc(fmt_short(s["start"])), esc(R.hb(s["bytes"])), s["files"]))
+    empty_txt = "近期沒有待傳或異常紀錄" if recent_pool else "尚無紀錄"
     h.append("<div class='recent'><div class='rh'><b>最近活動</b><a href='/diagnostics'>全部 ›</a></div><div class='mini-row'>%s</div></div>" % (
-        "".join(minis) or "<div class='muted' style='padding:8px 0 4px'>尚無紀錄</div>"))
+        "".join(minis) or "<div class='muted' style='padding:8px 0 4px'>%s</div>" % empty_txt))
     # 7-day upload spark
     keys = list(daily.keys())
     last7 = keys[-7:]
