@@ -134,7 +134,7 @@ class RestartHttpTest(unittest.TestCase):
 
     def test_flow(self):
         ctrl = self.srv.control
-        code, body = self.req("GET", "/")
+        code, body = self.req("GET", "/web/partial/overview")
         self.assertEqual(code, 200)
         self.assertIn("重啟傳輸", body)
         self.assertIn("data-avail='0' disabled", body)       # offline -> disabled
@@ -144,9 +144,9 @@ class RestartHttpTest(unittest.TestCase):
         ctrl.update_heartbeat(dict(upload_state="idle"))
         code, body = self.req("POST", "/web/control/restart-transfer", {}, ui=False)
         self.assertEqual(code, 403)
-        code, body = self.req("GET", "/")
+        code, body = self.req("GET", "/web/partial/overview")
         self.assertIn("class='rtbtn' data-avail='1'", body)
-        code, body = self.req("GET", "/diagnostics")
+        code, body = self.req("GET", "/web/partial/diagnostics")
         self.assertEqual(code, 200)
         self.assertIn("rtbtn compact", body)
         code, body = self.req("POST", "/web/control/restart-transfer", {})
@@ -161,12 +161,12 @@ class RestartHttpTest(unittest.TestCase):
         ctrl.ack_command(cid, "acked", {"triggered": True})
         code, body = self.req("GET", "/web/control/restart-transfer?id=" + cid)
         self.assertEqual(json.loads(body)["command"]["status"], "acked")
-        for page in ("/", "/diagnostics", "/fragment/overview"):
+        for page in ("/web/partial/overview", "/web/partial/diagnostics", "/fragment/overview"):
             code, body = self.req("GET", page)
             self.assertEqual(code, 200)
             self.assertNotIn("NAS", body.replace("NAS_", ""))
         ctrl.update_heartbeat(dict(upload_state="uploading"))
-        code, body = self.req("GET", "/")
+        code, body = self.req("GET", "/web/partial/overview")
         self.assertIn("data-avail='0' disabled", body)
         code, body = self.req("POST", "/web/control/restart-transfer", {})
         self.assertEqual(code, 409)

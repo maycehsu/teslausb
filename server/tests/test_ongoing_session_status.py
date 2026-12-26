@@ -97,8 +97,8 @@ class OngoingSessionPagesTest(PwaDashboardTest):
         sessions = CS.build_sessions(evs, nas, {}, True, now=now,
                                      daemon_status=dict(connected=True, upload_state="uploading"))
         with mock.patch.object(WEB, "_sessions_safe", return_value=sessions),                 mock.patch.object(CS, "collect", return_value=sessions):
-            ov = self.req("GET", "/")[2].decode()
-            dg = self.req("GET", "/diagnostics")[2].decode()
+            ov = self.req("GET", "/web/partial/overview")[2].decode()
+            dg = self.req("GET", "/web/partial/diagnostics")[2].decode()
         card = [c for c in re.split(r"(?=<div class='scard[ '])", dg) if c.startswith("<div class='scard ") or c.startswith("<div class='scard'")][0]
         title = html.unescape(re.search(r"<div class='rc-title'>(.*?)</div>", card, re.S).group(1))
         self.assertEqual(title, "傳輸中")

@@ -7,6 +7,7 @@ Manages:
   - Persistent exclude list (for archive-filter on the Pi)
   - Hook lifecycle / push-message event log
 """
+import hashlib
 import json
 import os
 import re
@@ -88,6 +89,7 @@ class ControlStore:
             cur = self._conn.cursor()
             cur.execute("PRAGMA journal_mode=WAL")
             cur.execute("PRAGMA synchronous=NORMAL")
+            cur.execute("PRAGMA secure_delete=ON")
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS kv (
@@ -174,10 +176,14 @@ class ControlStore:
                     pending_events INTEGER,
                     updated_at REAL NOT NULL,
                     payload_json TEXT NOT NULL,
-                    source_json TEXT NOT NULL DEFAULT '{}'
+                    source_json TEXT NOT NULL DEFAULT '{}',
+                    summary_json TEXT
                 )
                 """
             )
+            cols = {r[1] for r in cur.execute("PRAGMA table_info(connection_sessions)").fetchall()}
+            if "summary_json" not in cols:
+                cur.execute("ALTER TABLE connection_sessions ADD COLUMN summary_json TEXT")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_connection_sessions_start ON connection_sessions(start_ts DESC)")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_connection_sessions_active ON connection_sessions(is_active)")
             # Initialize default pause state if absent
@@ -1284,6 +1290,8 @@ class ControlStore:
                 changed = True
         if changed:
             self._kv_set("connection_event_archive", arch)
+            rev = int(self._kv_get("connection_archive_rev") or 0) + 1
+            self._kv_set("connection_archive_rev", rev)
         return arch
 
     def archive_connectivity_events(self):
@@ -1316,11 +1324,62 @@ class ControlStore:
             self._kv_set("connection_session_sig", sig)
             self._conn.commit()
 
-    def list_connection_sessions(self):
+    def get_session_fast_sig(self):
+        with self._lock:
+            return self._kv_get("connection_session_fast_sig")
+
+    def set_session_fast_sig(self, sig):
+        with self._lock:
+            self._kv_set("connection_session_fast_sig", sig)
+            self._conn.commit()
+
+    def get_session_inputs_meta(self):
+        """Cheap O(1) metadata for dirty-checking connection_sessions without reading multi-MB archives."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*), COALESCE(MAX(id), 0), COALESCE(MAX(ts_epoch), 0) FROM connectivity_events"
+            ).fetchone()
+            sess_cnt = self._conn.execute("SELECT COUNT(*) FROM connection_sessions").fetchone()[0]
+            gaps_row = self._conn.execute("SELECT value FROM kv WHERE key='presence_gaps'").fetchone()
+            arch_rev_row = self._conn.execute("SELECT value FROM kv WHERE key='connection_archive_rev'").fetchone()
+        gaps_raw = gaps_row[0] if gaps_row else ""
+        try:
+            arch_rev = int(json.loads(arch_rev_row[0])) if arch_rev_row else 0
+        except (ValueError, TypeError):
+            arch_rev = 0
+        return {
+            "ev_count": int(row[0] or 0),
+            "ev_max_id": int(row[1] or 0),
+            "ev_max_ts": float(row[2] or 0),
+            "sess_count": int(sess_cnt or 0),
+            "gaps_sig": hashlib.sha1(gaps_raw.encode("utf-8")).hexdigest()[:12],
+            "archive_rev": arch_rev,
+        }
+
+    def count_connection_sessions(self):
+        with self._lock:
+            return int(self._conn.execute("SELECT COUNT(*) FROM connection_sessions").fetchone()[0] or 0)
+
+    @staticmethod
+    def _make_summary_dict(payload):
+        if not isinstance(payload, dict):
+            return {}
+        s = {k: v for k, v in payload.items() if k != "events"}
+        s["event_count"] = len(payload.get("events") or [])
+        return s
+
+    def list_connection_sessions(self, limit=None):
         """Persisted sessions, newest first: list of dict(session_id, payload, source, updated_at)."""
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM connection_sessions ORDER BY start_ts DESC").fetchall()
+            if limit is not None:
+                rows = self._conn.execute(
+                    "SELECT session_id, payload_json, source_json, updated_at FROM connection_sessions ORDER BY start_ts DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT session_id, payload_json, source_json, updated_at FROM connection_sessions ORDER BY start_ts DESC"
+                ).fetchall()
         out = []
         for r in rows:
             try:
@@ -1334,6 +1393,70 @@ class ControlStore:
             out.append(dict(session_id=r["session_id"], payload=payload, source=source, updated_at=r["updated_at"]))
         return out
 
+    def list_connection_session_summaries(self, limit=None):
+        """Lightweight persisted session summaries (no raw events), newest first."""
+        with self._lock:
+            if limit is not None:
+                rows = self._conn.execute(
+                    "SELECT session_id, summary_json, updated_at FROM connection_sessions ORDER BY start_ts DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT session_id, summary_json, updated_at FROM connection_sessions ORDER BY start_ts DESC"
+                ).fetchall()
+            missing = [r["session_id"] for r in rows if not r["summary_json"]]
+            backfilled = {}
+            if missing:
+                marks = ",".join("?" for _ in missing)
+                prows = self._conn.execute(
+                    "SELECT session_id, payload_json FROM connection_sessions WHERE session_id IN (%s)" % marks,
+                    tuple(missing),
+                ).fetchall()
+                for pr in prows:
+                    try:
+                        p = json.loads(pr["payload_json"])
+                    except ValueError:
+                        continue
+                    sdict = self._make_summary_dict(p)
+                    sjson = json.dumps(sdict, ensure_ascii=False, default=str)
+                    self._conn.execute(
+                        "UPDATE connection_sessions SET summary_json=? WHERE session_id=?",
+                        (sjson, pr["session_id"]),
+                    )
+                    backfilled[pr["session_id"]] = sdict
+                self._conn.commit()
+        out = []
+        for r in rows:
+            sid = r["session_id"]
+            if sid in backfilled:
+                summary = backfilled[sid]
+            else:
+                try:
+                    summary = json.loads(r["summary_json"])
+                except (ValueError, TypeError):
+                    continue
+            out.append(dict(session_id=sid, summary=summary, updated_at=r["updated_at"]))
+        return out
+
+    def get_connection_session(self, session_id):
+        """Fetch one persisted session full payload by session_id."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return None
+        with self._lock:
+            r = self._conn.execute(
+                "SELECT session_id, payload_json, updated_at FROM connection_sessions WHERE session_id=?",
+                (sid,),
+            ).fetchone()
+        if r is None:
+            return None
+        try:
+            payload = json.loads(r["payload_json"])
+        except ValueError:
+            return None
+        return dict(session_id=r["session_id"], payload=payload, updated_at=r["updated_at"])
+
     def upsert_connection_sessions(self, records):
         """records: list of dict(session_id, payload, source). Upsert by session_id."""
         now = time.time()
@@ -1342,17 +1465,19 @@ class ControlStore:
                 p = rec["payload"]
                 w = p.get("wifi") or {}
                 tr = p.get("transfer") or {}
+                sdict = self._make_summary_dict(p)
                 self._conn.execute(
                     """
                     INSERT INTO connection_sessions(session_id, start_ts, end_ts, last_ts, ssid, status, is_active,
-                        transfer_bytes, transfer_files, pending_files, pending_events, updated_at, payload_json, source_json)
-                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        transfer_bytes, transfer_files, pending_files, pending_events, updated_at, payload_json, source_json, summary_json)
+                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(session_id) DO UPDATE SET
                         start_ts=excluded.start_ts, end_ts=excluded.end_ts, last_ts=excluded.last_ts,
                         ssid=excluded.ssid, status=excluded.status, is_active=excluded.is_active,
                         transfer_bytes=excluded.transfer_bytes, transfer_files=excluded.transfer_files,
                         pending_files=excluded.pending_files, pending_events=excluded.pending_events,
-                        updated_at=excluded.updated_at, payload_json=excluded.payload_json, source_json=excluded.source_json
+                        updated_at=excluded.updated_at, payload_json=excluded.payload_json,
+                        source_json=excluded.source_json, summary_json=excluded.summary_json
                     """,
                     (
                         rec["session_id"], float(p.get("start_ts") or 0), p.get("end_ts"), p.get("last_ts"),
@@ -1362,6 +1487,7 @@ class ControlStore:
                         p.get("pending_reported_files"), p.get("pending_reported_events"),
                         now, json.dumps(p, ensure_ascii=False, default=str),
                         json.dumps(rec.get("source") or {}, ensure_ascii=False, default=str),
+                        json.dumps(sdict, ensure_ascii=False, default=str),
                     ),
                 )
             self._conn.commit()

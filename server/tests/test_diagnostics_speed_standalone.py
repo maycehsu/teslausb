@@ -126,11 +126,14 @@ class StandaloneHttpTest(unittest.TestCase):
 
     def test_diagnostics_serves_standalone_speed_section(self):
         with urllib.request.urlopen("http://127.0.0.1:%d/diagnostics" % self.port, timeout=10) as r:
+            shell = r.read().decode("utf-8")
+            self.assertEqual(r.status, 200)
+        self.assertIn(".spd-sect{", shell)
+        with urllib.request.urlopen("http://127.0.0.1:%d/web/partial/diagnostics" % self.port, timeout=10) as r:
             body = r.read().decode("utf-8")
             self.assertEqual(r.status, 200)
         self.assertIn("id='speed-sect'", body)
         self.assertLess(body.index("id='speed-sect'"), body.index("<h2>連線階段紀錄</h2>"))
-        self.assertIn(".spd-sect{", body)
         self.assertNotIn("Traceback", body)
 
 

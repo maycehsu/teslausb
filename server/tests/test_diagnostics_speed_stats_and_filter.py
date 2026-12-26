@@ -156,13 +156,15 @@ class DiagnosticsHttpTest(unittest.TestCase):
             return r.status, r.read().decode("utf-8")
 
     def test_diagnostics_has_card_and_toggle_without_ips(self):
-        code, body = self.get("/diagnostics")
+        code, body = self.get("/web/partial/diagnostics")
         self.assertEqual(code, 200)
         self.assertIn("傳輸速率統計", body)
         self.assertIn("id='ssid-speed'", body)
         self.assertIn("隱藏無待傳", body)
-        self.assertIn("diag.hideEmpty", body)
-        self.assertIn(".spd-card{", body)
+        code_sh, sh = self.get("/diagnostics")
+        self.assertEqual(code_sh, 200)
+        self.assertIn("diag.hideEmpty", sh)
+        self.assertIn(".spd-card{", sh)
         self.assertNotIn("Traceback", body)
         self.assertIsNone(re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", body.replace("127.0.0.1", "")))
         code, adv = self.get("/diagnostics?level=advanced")

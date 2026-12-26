@@ -248,11 +248,11 @@ class WifiApHttpTest(unittest.TestCase):
         self.assertIn("前一個連線的 AP（HomeNet）", json.loads(body)["error"])
         code, body = self.req("POST", "/web/control/wifi-aps/edit", dict(ssid="Phone", password=""))
         self.assertEqual(code, 200, body)
-        for path in ("/web/control/wifi-aps", "/web/control/state", "/settings"):
+        for path in ("/web/control/wifi-aps", "/web/control/state", "/settings", "/web/partial/settings"):
             code, body = self.req("GET", path)
             self.assertEqual(code, 200, path)
             self.assertNotIn(PW1, body, path)
-        code, html = self.req("GET", "/settings")
+        code, html = self.req("GET", "/web/partial/settings")
         for needle in ("Wi-Fi 基地台（AP）設定", "最近連線・已鎖定", "前一個連線的 AP 無法修改或刪除，避免改錯斷聯。",
                        "新增 AP", "id='wifi-count'", "待 Pi 上線套用", "開放網路"):
             self.assertIn(needle, html, needle)

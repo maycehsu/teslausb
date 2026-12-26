@@ -27,6 +27,7 @@ folder>", "convert": bool}). It only records the selection (validated against th
 <TESLAUSB_MON>/chime/ and, when asked, makes an ffmpeg-converted copy there. See chime.py.
 """
 import ipaddress
+import gzip
 import argparse, calendar, html, json, os, queue, re, socket, subprocess, sys, threading, time, urllib.parse
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1451,9 +1452,10 @@ document.addEventListener('change',function(ev){
   if(cur&&pv.contains(cur))stopAll();
   pv.hidden=true; $('.vmsg',box).textContent='';
 });
-var nb=$('#newfiles'); if(nb)nb.addEventListener('click',function(){location.reload()});
-var q=$('#q'); if(q)q.addEventListener('input',function(){
-  var v=q.value.trim().toLowerCase(), n=0;
+document.addEventListener('click',function(ev){ if(ev.target&&ev.target.id==='newfiles') location.reload(); });
+document.addEventListener('input',function(ev){
+  if(!ev.target||ev.target.id!=='q') return;
+  var v=ev.target.value.trim().toLowerCase(), n=0;
   $$('.chime').forEach(function(c){var ok=!v||c.getAttribute('data-search').indexOf(v)>=0; c.style.display=ok?'':'none'; if(ok)n++;});
   var cnt=$('#cnt'); if(cnt)cnt.textContent=n+' 個';
 });
@@ -1476,7 +1478,7 @@ function tick(){
   fetch((live&&live.getAttribute('data-src')||'/fragment/live')+(qs?'?'+qs:''),{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error(r.status);return r.text()})
   .then(function(t){
     var open=$$('details',live).map(function(d){return d.open});
-    live.innerHTML=t; lastFull=Date.now(); $$('details',live).forEach(function(d,i){if(open[i])d.open=true;});
+    live.innerHTML=t; lastFull=Date.now(); try{ var ck=live.getAttribute("data-cache-key"); if(ck) sessionStorage.setItem("tsusb_p_v1_"+ck, t); }catch(e){} $$('details',live).forEach(function(d,i){if(open[i])d.open=true;});
     applyFolds();
     if(window.rtApply)window.rtApply();
     var d=new Date(); if(stamp)stamp.textContent='更新於 '+pad(d.getHours())+':'+pad(d.getMinutes())+':'+pad(d.getSeconds());
@@ -1501,9 +1503,11 @@ function startStream(){
   });
   es.onerror=function(){if(pulse&&!streamOK())pulse.className='pulse stale'};
 }
-startStream();
-setInterval(function(){if(!streamOK()||Date.now()-lastFull>10000)tick()},3000);
-document.addEventListener('visibilitychange',function(){if(!document.hidden)tick()});
+if(live){
+  startStream();
+  setInterval(function(){if(!streamOK()||Date.now()-lastFull>10000)tick()},3000);
+  document.addEventListener('visibilitychange',function(){if(!document.hidden)tick()});
+}
 })();
 """
 
@@ -1672,8 +1676,18 @@ class H(BaseHTTPRequestHandler):
         if "html" in (ctype or "") and isinstance(body, str):
             body = server_wording(body)
         b = body.encode("utf-8")
+        ct_low = (ctype or "").lower()
+        compressible = ct_low.startswith(("text/", "application/json", "application/javascript", "application/manifest+json", "image/svg+xml"))
+        use_gzip = False
+        if compressible and len(b) >= 1024 and "gzip" in (self.headers.get("Accept-Encoding") or "").lower():
+            b = gzip.compress(b, compresslevel=5)
+            use_gzip = True
         self.send_response(code)
         self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(b)))
+        if compressible:
+            self.send_header("Vary", "Accept-Encoding")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Cache-Control", "no-store"); self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         if not self._head: self.wfile.write(b)
@@ -1834,13 +1848,37 @@ class H(BaseHTTPRequestHandler):
             self._json(200, dict(level=lvl, count=len(evs), summary=self.server.control.get_connectivity_summary(), events=evs))
             return
         if path in ("/", "/index.html"):
-            self._send(200, overview_page(build(self.server.src, days, self.server.control), days, n, self._chime_ok(), self.server.control), "text/html; charset=utf-8")
-        elif path == "/fragment/overview":
+            if q.get("sync") == "1":
+                self._send(200, overview_page(build(self.server.src, days, self.server.control), days, n, self._chime_ok(), self.server.control), "text/html; charset=utf-8")
+            else:
+                self._send(200, overview_shell_page(self.server.src, days, n), "text/html; charset=utf-8")
+        elif path in ("/fragment/overview", "/web/partial/overview"):
             self._send(200, overview_html(build(self.server.src, days, self.server.control), days, n, self.server.control), "text/html; charset=utf-8")
         elif path in ("/diagnostics", "/diagnostics/"):
-            self._send(200, diagnostics_page(build(self.server.src, days, self.server.control), self.server.control, q.get("level", "basic")), "text/html; charset=utf-8")
+            if q.get("sync") == "1":
+                self._send(200, diagnostics_page(build(self.server.src, days, self.server.control), self.server.control, q.get("level", "basic")), "text/html; charset=utf-8")
+            else:
+                self._send(200, diagnostics_shell_page(q.get("level", "basic")), "text/html; charset=utf-8")
+        elif path == "/web/partial/diagnostics":
+            self._send(200, diagnostics_html(build(self.server.src, days, self.server.control), self.server.control, q.get("level", "basic")), "text/html; charset=utf-8")
         elif path in ("/settings", "/settings/"):
-            self._send(200, settings_page(self._chime_ok(), self.server.control), "text/html; charset=utf-8")
+            if q.get("sync") == "1":
+                self._send(200, settings_page(self._chime_ok(), self.server.control), "text/html; charset=utf-8")
+            else:
+                self._send(200, settings_shell_page(), "text/html; charset=utf-8")
+        elif path == "/web/partial/settings":
+            self._send(200, settings_body_html(self._chime_ok(), self.server.control), "text/html; charset=utf-8")
+        elif path == "/web/partial/cam":
+            self._send(200, CV.cam_chrome_html() + RU.entry_card_html(), "text/html; charset=utf-8")
+        elif path.startswith("/web/partial/session/") or path == "/web/session-detail":
+            sid = urllib.parse.unquote(path[len("/web/partial/session/"):]) if path.startswith("/web/partial/session/") else urllib.parse.unquote(q.get("id", ""))
+            sess = CS.get_session_detail(self.server.control, sid)
+            if sess is None and sid:
+                sess = CS.get_session_detail(self.server.control, sid, data=build(self.server.src, days, self.server.control))
+            if sess is None:
+                self._send(404, "<div class='async-err'><p>找不到這筆連線階段紀錄。</p></div>", "text/html; charset=utf-8")
+            else:
+                self._send(200, session_detail_html(sess), "text/html; charset=utf-8")
         elif path == "/manifest.webmanifest":
             self._send(200, UI.manifest(), "application/manifest+json; charset=utf-8")
         elif path == "/sw.js":
@@ -1852,8 +1890,11 @@ class H(BaseHTTPRequestHandler):
         elif path == "/icon-512.png":
             self._send_bytes(200, UI.icon_png(512), "image/png")
         elif path == "/cam":
-            doc = CV.cam_page(CSS, esc, CAM.CAM_ROOT)
-            doc = doc.replace("<div id='camapp'></div>", RU.entry_card_html() + "<div id='camapp'></div>", 1)
+            if q.get("sync") == "1":
+                doc = CV.cam_page(CSS, esc, CAM.CAM_ROOT, async_shell=False)
+                doc = doc.replace("<div id='camapp'></div>", RU.entry_card_html() + "<div id='camapp'></div>", 1)
+            else:
+                doc = CV.cam_page(CSS, esc, CAM.CAM_ROOT, async_shell=True)
             self._send(200, doc, "text/html; charset=utf-8")
         elif path in ("/cam/recent", "/cam/recent/"):
             self._send(200, RU.recent_page(CSS), "text/html; charset=utf-8")
@@ -2522,6 +2563,20 @@ HELP_OVERVIEW = (
 )
 
 
+def overview_shell_page(src_obj=None, days=14, n=20):
+    stamp = "<span class='pulse' id='pulse'></span><span id='stamp'>載入中…</span>"
+    qs = "?days=%d&n=%d" % (int(days), int(n)) if (int(days) != 14 or int(n) != 20) else ""
+    origin = ("本機 " + src_obj.base) if (src_obj is not None and src_obj.mode == "local") else (getattr(src_obj, "ssh_host", "Server") if src_obj is not None else "Server")
+    doc = ("<!doctype html><html lang='zh-Hant'><head><meta charset='utf-8'>"
+           "<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'><meta name='color-scheme' content='dark'>"
+           "<title>TeslaUSB 監控</title><style>%s</style></head><body><main>"
+           "<header class='top'></header>"
+           "<div id='live' data-src='/fragment/overview' data-async-url='/web/partial/overview%s' data-cache-key='overview'>%s</div>"
+           "</main><script>%s</script></body></html>") % (
+        CSS + MG.STORAGE_CSS + CONTROL_CSS + PAGE_CSS + RESTART_CSS, qs, UI.skeleton_overview(), JS + CONTROL_JS + OV_JS + RESTART_JS)
+    return UI.decorate(doc, "home", "總覽", HELP_OVERVIEW % esc(origin), subtitle_html=stamp)
+
+
 def overview_page(data, days, n, local=False, ctrl=None):
     stamp = "<span class='pulse' id='pulse'></span><span id='stamp'>更新於 %s</span>" % esc(time.strftime("%H:%M:%S"))
     doc = ("<!doctype html><html lang='zh-Hant'><head><meta charset='utf-8'>"
@@ -2723,6 +2778,19 @@ def restart_transfer_button_html(ctrl, data=None, compact=False, sessions=None):
                 cls, 1 if avail else 0, "" if avail else " disabled", esc(title), label, label))
 
 
+def diagnostics_shell_page(level="basic"):
+    lvl = "advanced" if level == "advanced" else "basic"
+    qs = "?level=advanced" if lvl == "advanced" else ""
+    ck = "diagnostics_adv" if lvl == "advanced" else "diagnostics"
+    doc = ("<!doctype html><html lang='zh-Hant'><head><meta charset='utf-8'>"
+           "<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'><meta name='color-scheme' content='dark'>"
+           "<title>診斷 · TeslaUSB</title><style>%s</style></head><body><main><header class='top'></header>"
+           "<div id='diag-body' data-async-url='/web/partial/diagnostics%s' data-cache-key='%s'>%s</div>"
+           "</main><script>%s</script></body></html>") % (
+        CSS + MG.STORAGE_CSS + CONTROL_CSS + PAGE_CSS + LOG_CSS + SESSION_CSS + MORE_FOLD_CSS + SPEED_STATS_CSS + RESTART_CSS, qs, ck, UI.skeleton_diagnostics(), CONTROL_JS + SPEED_STATS_JS + RESTART_JS)
+    return UI.decorate(doc, "diag", "診斷", HELP_DIAG)
+
+
 def diagnostics_page(data, ctrl, level="basic"):
     doc = ("<!doctype html><html lang='zh-Hant'><head><meta charset='utf-8'>"
            "<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'><meta name='color-scheme' content='dark'>"
@@ -2861,18 +2929,31 @@ HELP_SETTINGS = ("<h3>上傳控制</h3><p>「暫停上傳」會讓 Pi 下次連�
                  "<h3>儲存空間</h3><p>顯示 Server 上 TeslaCam 各資料夾的佔用容量與剩餘空間。刪除／垃圾桶功能目前暫停開放。</p>")
 
 
-def settings_page(local, ctrl):
+def settings_body_html(local, ctrl):
     chime = chime_section(local)
-    chime = re.sub(r"<h2>鎖車音效 <small>.*?</small></h2>", "<div class='sect'><h2>鎖車音效</h2></div>", chime)
     chime = chime.replace("<h2>鎖車音效</h2>", "<div class='sect'><h2>鎖車音效</h2></div>")
     chime = re.sub(r"<p class='muted'>把 \.wav 檔.*?</p>", "", chime, flags=re.S)
     storage = MG.storage_panel(CFG.state_dir()) if local else ""
     storage = storage.replace("<h2>儲存空間 <small>目前佔用容量</small></h2>", "<div class='sect'><h2>儲存空間</h2><a href='/manage/storage'>明細 ›</a></div>")
+    return upload_control_html(ctrl) + sentry_settings_html(ctrl) + wifi_aps_settings_html(ctrl) + chime + storage
+
+
+def settings_shell_page():
     doc = ("<!doctype html><html lang='zh-Hant'><head><meta charset='utf-8'>"
            "<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'><meta name='color-scheme' content='dark'>"
-           "<title>設定 · TeslaUSB</title><style>%s</style></head><body><main><header class='top'></header>%s%s%s%s%s"
+           "<title>設定 · TeslaUSB</title><style>%s</style></head><body><main><header class='top'></header>"
+           "<div id='settings-body' data-async-url='/web/partial/settings' data-cache-key='settings'>%s</div>"
            "</main><script>%s</script></body></html>") % (
-        CSS + MG.STORAGE_CSS + CONTROL_CSS + PAGE_CSS + SENTRY_CSS + WIFI_APS_CSS, upload_control_html(ctrl), sentry_settings_html(ctrl), wifi_aps_settings_html(ctrl), chime, storage, JS + CONTROL_JS + SENTRY_JS + WIFI_APS_JS)
+        CSS + MG.STORAGE_CSS + CONTROL_CSS + PAGE_CSS + SENTRY_CSS + WIFI_APS_CSS, UI.skeleton_settings(), JS + CONTROL_JS + SENTRY_JS + WIFI_APS_JS)
+    return UI.decorate(doc, "settings", "設定", HELP_SETTINGS)
+
+
+def settings_page(local, ctrl):
+    doc = ("<!doctype html><html lang='zh-Hant'><head><meta charset='utf-8'>"
+           "<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'><meta name='color-scheme' content='dark'>"
+           "<title>設定 · TeslaUSB</title><style>%s</style></head><body><main><header class='top'></header>%s"
+           "</main><script>%s</script></body></html>") % (
+        CSS + MG.STORAGE_CSS + CONTROL_CSS + PAGE_CSS + SENTRY_CSS + WIFI_APS_CSS, settings_body_html(local, ctrl), JS + CONTROL_JS + SENTRY_JS + WIFI_APS_JS)
     return UI.decorate(doc, "settings", "設定", HELP_SETTINGS)
 
 
@@ -3771,144 +3852,161 @@ def _card_metrics_html(s):
 
 
 
-def session_cards_html(sessions):
+def session_detail_html(s):
+    w = s.get("wifi") or {}
+    title, kind, outcome = session_status(s)
+    tone, ic = _KIND_ICON.get(kind, ("grey", "clock"))
+    if outcome == "live":
+        tone, ic = "green", "pulse"
+    failed = outcome == "failed"
+    ssid = w.get("ssid") or ""
+    rssi = w.get("rssi_dbm")
+    tr = s.get("transfer") or {}
+    tstate = tr.get("state") or ""
+    files = int(tr.get("files") or 0)
+    nbytes = int(tr.get("bytes") or 0)
+    # ---- detail template
+    d = ["<div class='dv-hero'><span class='ib %s'>%s</span><div><b>%s</b><span>%s · %s</span></div></div>" % (
+        tone, _isvg(GI[ic]), esc(title), esc(_full_range(s)), esc(_dur_zh(s.get("duration_sec"))))]
+    d.append("<div class='dv-sec'>資訊</div><div class='dv-card'>")
+    if failed:
+        fkind = "warn" if kind == "warn" else "bad"
+        d.append(_info_row("alert", "orange" if fkind == "warn" else "red", "連線結果", "失敗", fkind))
+        d.append(_info_row("alert", "orange" if fkind == "warn" else "red", "失敗階段",
+                           s.get("failed_stage_label") or "—", fkind))
+        d.append(_info_row("alert", "orange" if fkind == "warn" else "red", "失敗原因",
+                           _redact_ips(s.get("failure_reason") or "—"), fkind))
+    else:
+        d.append(_info_row("pulse" if outcome == "live" else ("alert" if outcome == "pending" else "check"),
+                           "green" if outcome in ("live", "success") else ("orange" if outcome == "pending" else "grey"),
+                           "連線結果", (title if title in ("傳輸中", "連線中") else "連線中") if outcome == "live" else ("成功" if outcome == "success" else ("待確認" if outcome == "pending" else "已結束")),
+                           "ok" if outcome in ("live", "success") else ("warn" if outcome == "pending" else "off")))
+    d.append(_info_row("clock", "blue", "時間區間", "%s（%s）" % (_full_range(s), _dur_zh(s.get("duration_sec")))))
+    if "wifi_duration_sec" in s:
+        d.append(_info_row("wifi", "blue", "Wi-Fi 連線時間", wifi_span_txt(s)))
+        d.append(_info_row("sync", "green" if s.get("transfer_span_state") == "done" else ("orange" if s.get("transfer_span_state") == "failed" else "grey"),
+                           "rsync 傳輸時間", transfer_span_txt(s)))
+        d.append(_info_row_html("clock", "green" if s.get("wifi_ongoing") else "grey", "最後連線／斷線", disconnect_html(s)))
+    wsz = ssid or "—"
+    if rssi is not None:
+        wsz += " · %d dBm" % int(rssi)
+    d.append(_info_row("wifi", "blue" if ssid else "grey", "Wi-Fi", wsz))
+    d.append(_info_row("files", "green" if tstate == "files" else "grey", "傳輸", _session_files_txt(s)))
+    if s.get("pending_reported"):
+        pn = int(s.get("pending_reported_files") or 0)
+        evn = s.get("pending_reported_events")
+        if pn == 0:
+            ptxt = "0 檔（無待傳檔案）"
+        elif evn is not None:
+            ptxt = "%d 個事件、%d 個檔案待傳" % (int(evn), pn)
+        else:
+            ptxt = "%d 檔待傳" % pn
+        if s.get("pending_reported_at"):
+            ptxt += " · %s 回報" % _hms(s["pending_reported_at"])
+        d.append(_info_row("files", "green", "待傳清單", ptxt, "ok"))
+    elif s.get("pending_reported") is False:
+        d.append(_info_row("files", "grey", "待傳清單", "Pi 尚未回報待傳清單", "off"))
+    if s.get("pending_reason"):
+        d.append(_info_row("alert", "orange", "中斷原因", "尚未確認：Server 看到傳輸開始後連線中斷，等 Pi 下次連線上傳紀錄後更新", "warn"))
+    if s.get("ts_path_label"):
+        d.append(_info_row("link", "blue", "Tailscale 路徑", s["ts_path_label"]))
+    rs = (s.get("rsync") or {}).get("status")
+    if rs in ("ok", "fail"):
+        d.append(_info_row("sync", "red" if rs == "fail" else "green", "rsync (SSH)", "失敗" if rs == "fail" else "成功",
+                           "bad" if rs == "fail" else "ok"))
+    elif rs == "running":
+        d.append(_info_row("sync", "blue", "rsync (SSH)", "傳輸中", ""))
+    if not failed and outcome not in ("pending", "live") and s.get("end_reason") and s.get("end_reason") not in (title, "連線中"):
+        d.append(_info_row("clock", "grey", "結束方式", s.get("end_reason"), "off"))
+    if disconnect_parts(s)[2] == "estimated":
+        d.append("<div class='disc-legend'><span class='disc-est'>斜體灰字</span>＝預估，<span class='disc-ok'>實色</span>＝已確認</div>")
+    d.append("</div>")
+    d.append(stage_timeline_html(s))
+    d.append("<div class='dv-sec'>統計</div><div class='stat-card'><div class='stat-grid'>")
+    d.append(_stile("clock", "blue", _dur_zh(s.get("duration_sec")), "連線時長"))
+    d.append(_stile("files", "green", "%d 檔" % files, "傳輸檔案"))
+    if files > 0 and tr.get("avg_bps"):
+        d.append(_stile("sync", "orange", _speed_txt(tr.get("avg_bps")), "平均傳輸速度"))
+    else:
+        d.append(_stile("sync", "orange", R.hb(nbytes) if nbytes else "0 MB", "傳輸資料量"))
+    d.append(_stile("wifi", "blue" if rssi is not None else "grey", ("%d dBm" % int(rssi)) if rssi is not None else "—", "Wi-Fi 訊號"))
+    d.append("</div></div>")
+    tl = []
+    for e in s.get("events") or []:
+        step = e.get("step") or ""
+        cls = "bad" if step in ("error", "rsync_fail", "sentry_on_fail", "sentry_off_fail") or step.endswith("_disconnected") else ("warn" if step in ("pi_sleep", "power_off", "sentry_on_skip", "sentry_off_skip") else ("sentry" if step in ("sentry_on", "sentry_off") else ""))
+        det = []
+        if e.get("error"):
+            det.append(str(e["error"]))
+        if e.get("detail") and e.get("detail") != e.get("error"):
+            det.append(str(e["detail"]))
+        if e.get("rssi_dbm") is not None:
+            det.append("%d dBm" % int(e["rssi_dbm"]))
+        lab = e.get("label") or step
+        if e.get("tier") == "advanced":
+            lab += "（進階）"
+        tl.append("<div class='sc-ev %s'><span class='t'>%s</span><div><div class='l'>%s</div>%s</div></div>" % (
+            cls, esc(time.strftime("%H:%M:%S", time.localtime(e["ts"] or 0))), esc(lab),
+            ("<div class='d'>%s</div>" % esc(_redact_ips(" · ".join(det)))) if det else ""))
+    sentry_evs = [e for e in (s.get("events") or []) if str(e.get("step") or "").startswith("sentry_")]
+    if sentry_evs:
+        d.append("<div class='dv-sec'>哨兵模式</div><div class='dv-card sentry-card'>")
+        for e in sentry_evs:
+            stp = str(e.get("step") or "")
+            lab = {"sentry_on": "開啟哨兵", "sentry_off": "關閉哨兵", "sentry_on_fail": "開啟哨兵失敗",
+                   "sentry_off_fail": "關閉哨兵失敗", "sentry_on_skip": "未開啟哨兵", "sentry_off_skip": "未關閉哨兵"}.get(stp, stp)
+            tone = "red" if stp.endswith("_fail") else ("grey" if stp.endswith("_skip") else "green")
+            vcls = "bad" if stp.endswith("_fail") else ("off" if stp.endswith("_skip") else "ok")
+            val = _hms(e.get("ts"))
+            det = str(e.get("detail") or "")
+            if "：" in det:
+                val += " · " + det.split("：", 1)[1]
+            d.append(_info_row("pulse" if stp == "sentry_on" else "clock", tone, lab, val, vcls))
+        d.append("</div>")
+    d.append("<details class='dv-raw'><summary>詳細時間軸與原始紀錄（%d）</summary><div class='sc-tl'>%s</div></details>" % (
+        len(tl), "".join(tl) or "<div class='muted'>無事件</div>"))
+    return "".join(d)
+
+
+def session_cards_html(sessions, inline_detail=False):
     if not sessions:
         return "<div class='panel muted' style='padding:16px'>尚無連線階段</div>"
     cards = []
     max_dur = max([int(x.get("duration_sec") or 0) for x in sessions] or [0])
     for s in sessions:
-        w = s["wifi"]
+        w = s.get("wifi") or {}
         title, kind, outcome = session_status(s)
         tone, ic = _KIND_ICON.get(kind, ("grey", "clock"))
         if outcome == "live":
             tone, ic = "green", "pulse"
         failed = outcome == "failed"
-        ssid = w.get("ssid") or ""
-        rssi = w.get("rssi_dbm")
         tr = s.get("transfer") or {}
-        tstate = tr.get("state") or ""
         bad = "1" if failed else "0"
         files = int(tr.get("files") or 0)
         nbytes = int(tr.get("bytes") or 0)
-        # ---- detail template
-        d = ["<div class='dv-hero'><span class='ib %s'>%s</span><div><b>%s</b><span>%s · %s</span></div></div>" % (
-            tone, _isvg(GI[ic]), esc(title), esc(_full_range(s)), esc(_dur_zh(s.get("duration_sec"))))]
-        d.append("<div class='dv-sec'>資訊</div><div class='dv-card'>")
-        if failed:
-            fkind = "warn" if kind == "warn" else "bad"
-            d.append(_info_row("alert", "orange" if fkind == "warn" else "red", "連線結果", "失敗", fkind))
-            d.append(_info_row("alert", "orange" if fkind == "warn" else "red", "失敗階段",
-                               s.get("failed_stage_label") or "—", fkind))
-            d.append(_info_row("alert", "orange" if fkind == "warn" else "red", "失敗原因",
-                               _redact_ips(s.get("failure_reason") or "—"), fkind))
-        else:
-            d.append(_info_row("pulse" if outcome == "live" else ("alert" if outcome == "pending" else "check"),
-                               "green" if outcome in ("live", "success") else ("orange" if outcome == "pending" else "grey"),
-                               "連線結果", (title if title in ("傳輸中", "連線中") else "連線中") if outcome == "live" else ("成功" if outcome == "success" else ("待確認" if outcome == "pending" else "已結束")),
-                               "ok" if outcome in ("live", "success") else ("warn" if outcome == "pending" else "off")))
-        d.append(_info_row("clock", "blue", "時間區間", "%s（%s）" % (_full_range(s), _dur_zh(s.get("duration_sec")))))
-        if "wifi_duration_sec" in s:
-            d.append(_info_row("wifi", "blue", "Wi-Fi 連線時間", wifi_span_txt(s)))
-            d.append(_info_row("sync", "green" if s.get("transfer_span_state") == "done" else ("orange" if s.get("transfer_span_state") == "failed" else "grey"),
-                               "rsync 傳輸時間", transfer_span_txt(s)))
-            d.append(_info_row_html("clock", "green" if s.get("wifi_ongoing") else "grey", "最後連線／斷線", disconnect_html(s)))
-        wsz = ssid or "—"
-        if rssi is not None:
-            wsz += " · %d dBm" % int(rssi)
-        d.append(_info_row("wifi", "blue" if ssid else "grey", "Wi-Fi", wsz))
-        d.append(_info_row("files", "green" if tstate == "files" else "grey", "傳輸", _session_files_txt(s)))
-        if s.get("pending_reported"):
-            pn = int(s.get("pending_reported_files") or 0)
-            evn = s.get("pending_reported_events")
-            if pn == 0:
-                ptxt = "0 檔（無待傳檔案）"
-            elif evn is not None:
-                ptxt = "%d 個事件、%d 個檔案待傳" % (int(evn), pn)
-            else:
-                ptxt = "%d 檔待傳" % pn
-            if s.get("pending_reported_at"):
-                ptxt += " · %s 回報" % _hms(s["pending_reported_at"])
-            d.append(_info_row("files", "green", "待傳清單", ptxt, "ok"))
-        elif s.get("pending_reported") is False:
-            d.append(_info_row("files", "grey", "待傳清單", "Pi 尚未回報待傳清單", "off"))
-        if s.get("pending_reason"):
-            d.append(_info_row("alert", "orange", "中斷原因", "尚未確認：Server 看到傳輸開始後連線中斷，等 Pi 下次連線上傳紀錄後更新", "warn"))
-        if s.get("ts_path_label"):
-            d.append(_info_row("link", "blue", "Tailscale 路徑", s["ts_path_label"]))
-        rs = (s.get("rsync") or {}).get("status")
-        if rs in ("ok", "fail"):
-            d.append(_info_row("sync", "red" if rs == "fail" else "green", "rsync (SSH)", "失敗" if rs == "fail" else "成功",
-                               "bad" if rs == "fail" else "ok"))
-        elif rs == "running":
-            d.append(_info_row("sync", "blue", "rsync (SSH)", "傳輸中", ""))
-        if not failed and outcome not in ("pending", "live") and s.get("end_reason") and s.get("end_reason") not in (title, "連線中"):
-            d.append(_info_row("clock", "grey", "結束方式", s.get("end_reason"), "off"))
-        if disconnect_parts(s)[2] == "estimated":
-            d.append("<div class='disc-legend'><span class='disc-est'>斜體灰字</span>＝預估，<span class='disc-ok'>實色</span>＝已確認</div>")
-        d.append("</div>")
-        d.append(stage_timeline_html(s))
-        d.append("<div class='dv-sec'>統計</div><div class='stat-card'><div class='stat-grid'>")
-        d.append(_stile("clock", "blue", _dur_zh(s.get("duration_sec")), "連線時長"))
-        d.append(_stile("files", "green", "%d 檔" % files, "傳輸檔案"))
-        if files > 0 and tr.get("avg_bps"):
-            d.append(_stile("sync", "orange", _speed_txt(tr.get("avg_bps")), "平均傳輸速度"))
-        else:
-            d.append(_stile("sync", "orange", R.hb(nbytes) if nbytes else "0 MB", "傳輸資料量"))
-        d.append(_stile("wifi", "blue" if rssi is not None else "grey", ("%d dBm" % int(rssi)) if rssi is not None else "—", "Wi-Fi 訊號"))
-        d.append("</div></div>")
-        tl = []
-        for e in s.get("events") or []:
-            step = e.get("step") or ""
-            cls = "bad" if step in ("error", "rsync_fail", "sentry_on_fail", "sentry_off_fail") or step.endswith("_disconnected") else ("warn" if step in ("pi_sleep", "power_off", "sentry_on_skip", "sentry_off_skip") else ("sentry" if step in ("sentry_on", "sentry_off") else ""))
-            det = []
-            if e.get("error"):
-                det.append(str(e["error"]))
-            if e.get("detail") and e.get("detail") != e.get("error"):
-                det.append(str(e["detail"]))
-            if e.get("rssi_dbm") is not None:
-                det.append("%d dBm" % int(e["rssi_dbm"]))
-            lab = e.get("label") or step
-            if e.get("tier") == "advanced":
-                lab += "（進階）"
-            tl.append("<div class='sc-ev %s'><span class='t'>%s</span><div><div class='l'>%s</div>%s</div></div>" % (
-                cls, esc(time.strftime("%H:%M:%S", time.localtime(e["ts"] or 0))), esc(lab),
-                ("<div class='d'>%s</div>" % esc(_redact_ips(" · ".join(det)))) if det else ""))
-        sentry_evs = [e for e in (s.get("events") or []) if str(e.get("step") or "").startswith("sentry_")]
-        if sentry_evs:
-            d.append("<div class='dv-sec'>哨兵模式</div><div class='dv-card sentry-card'>")
-            for e in sentry_evs:
-                stp = str(e.get("step") or "")
-                lab = {"sentry_on": "開啟哨兵", "sentry_off": "關閉哨兵", "sentry_on_fail": "開啟哨兵失敗",
-                       "sentry_off_fail": "關閉哨兵失敗", "sentry_on_skip": "未開啟哨兵", "sentry_off_skip": "未關閉哨兵"}.get(stp, stp)
-                tone = "red" if stp.endswith("_fail") else ("grey" if stp.endswith("_skip") else "green")
-                vcls = "bad" if stp.endswith("_fail") else ("off" if stp.endswith("_skip") else "ok")
-                val = _hms(e.get("ts"))
-                det = str(e.get("detail") or "")
-                if "：" in det:
-                    val += " · " + det.split("：", 1)[1]
-                d.append(_info_row("pulse" if stp == "sentry_on" else "clock", tone, lab, val, vcls))
-            d.append("</div>")
-        d.append("<details class='dv-raw'><summary>詳細時間軸與原始紀錄（%d）</summary><div class='sc-tl'>%s</div></details>" % (
-            len(tl), "".join(tl) or "<div class='muted'>無事件</div>"))
-        # card subtitle: time range (+ Tailscale path); the duration is on the timeline bar, so the line is not cut off
+        sid = str(s.get("session_id") or "").strip()
         sub = _full_range(s)
         if s.get("ts_path_label"):
             sub += " · " + s["ts_path_label"]
         fail_line = _session_bar(s, max_dur)
+        det_attrs = ""
+        if sid:
+            det_attrs = " data-session-id='%s' data-detail-url='/web/partial/session/%s'" % (esc(sid), esc(urllib.parse.quote(sid, safe="")))
+        tpl_html = ("<template class='dtpl'>%s</template>" % session_detail_html(s)) if (inline_detail or not sid) else ""
         cards.append(
             "<div class='scard%s' role='button' tabindex='0' data-detail='session' data-dv-title='連線詳情' data-rec='s' data-ts='%d' data-bad='%s'"
-            " data-outcome='%s' data-files='%d' data-bytes='%d' data-empty='%s'>"
+            " data-outcome='%s' data-files='%d' data-bytes='%d' data-empty='%s'%s>"
             "<div class='rc-top'><span class='ib %s'>%s</span><div class='rc-h'><div class='rc-title'>%s</div><div class='rc-sub'>%s</div></div>"
             "<span class='rc-time'>%s</span></div>"
             "%s"
             "%s"
-            "<template class='dtpl'>%s</template></div>" % (
+            "%s</div>" % (
                 " live" if s.get("ongoing") else "", int(s["start_ts"]), bad, esc(outcome), files, nbytes,
-                "1" if is_no_pending_session(s) else "0",
+                "1" if is_no_pending_session(s) else "0", det_attrs,
                 tone, _isvg(GI[ic]), esc(title), esc(sub), esc(_md_hm(s["start_ts"])),
                 fail_line,
                 _card_metrics_html(s),
-                "".join(d)))
+                tpl_html))
     return "<div id='connlog-panel'>" + fold_older(cards, "scards") + "</div>"
 
 
@@ -4046,11 +4144,18 @@ def wifi_entries_html(entries):
     return "<div id='wifi-entries'>" + fold_older(rows, "wlist") + "</div>"
 
 
-def _sessions_safe(data, ctrl):
+def _sessions_safe(data, ctrl, limit=None):
     try:
-        return CS.collect(ctrl, data)
+        return CS.list_session_summaries(ctrl, data, limit=limit)
     except Exception:
         return []
+
+
+def _session_summaries_safe(data, ctrl, limit=None):
+    try:
+        return _sessions_safe(data, ctrl, limit=limit)
+    except TypeError:
+        return _sessions_safe(data, ctrl)[:limit] if limit else _sessions_safe(data, ctrl)
 
 
 def overview_html(data, days, n, ctrl=None):
@@ -4070,13 +4175,21 @@ def overview_html(data, days, n, ctrl=None):
     live = pi is True
     last = ds.get("last_seen")
     cc = _clip_counts()
-    sessions = _sessions_safe(data, ctrl)
+    sessions = _session_summaries_safe(data, ctrl, limit=8)
+    total_sessions = len(sessions)
+    if ctrl is not None and hasattr(ctrl, "count_connection_sessions"):
+        try:
+            c_cnt = ctrl.count_connection_sessions()
+            if c_cnt > total_sessions:
+                total_sessions = c_cnt
+        except Exception:
+            pass
     # ---- hero
     chips = []
     if cc:
         chips.append("<span class='chip2'>%d 個事件</span>" % cc["total"])
-    if sessions:
-        chips.append("<span class='chip2'>%d 段連線</span>" % len(sessions))
+    if total_sessions:
+        chips.append("<span class='chip2'>%d 段連線</span>" % total_sessions)
     meta = data.get("ts_meta") or {}
     host = (meta.get("hostname") or ds.get("tailscale_hostname") or "") if (live or ctrl is None) else ""
     if host:
@@ -4226,7 +4339,7 @@ def diagnostics_html(data, ctrl, level="basic"):
     h = []
     ds = ctrl.get_daemon_status() if ctrl is not None else {}
     dc, ts_live = daemon_live(ctrl)
-    sessions = _sessions_safe(data, ctrl)
+    sessions = _session_summaries_safe(data, ctrl)
     try:
         wentries = wifi_entries_for(data, ctrl)
     except Exception:
@@ -4493,7 +4606,7 @@ function wifiDelete(btn){
   if(!confirm('確定要刪除 AP「'+ssid+'」？')) return;
   wifiPost('/web/control/wifi-aps/delete',{ssid:ssid},'已刪除');
 }
-document.addEventListener('DOMContentLoaded', function(){ if(document.getElementById('wifi-list')){ wifiRefresh(); setInterval(wifiRefresh, 15000); } });
+var _wifiTimer=null; function wifiInit(){ if(document.getElementById('wifi-list')){ wifiRefresh(); if(!_wifiTimer) _wifiTimer=setInterval(wifiRefresh, 15000); } } window.wifiInit=wifiInit; document.addEventListener('DOMContentLoaded', wifiInit);
 """
 
 
@@ -4692,12 +4805,10 @@ SPEED_STATS_CSS = """
 
 SPEED_STATS_JS = """(function(){
 var KEY='diag.hideEmpty';
-var chip=document.getElementById('hide-empty');
-if(!chip) return;
-var hide=true, range='today';
-try{ var sv=localStorage.getItem(KEY); if(sv==='0') hide=false; else if(sv==='1') hide=true; }catch(e){}
-try{ var q=new URLSearchParams(location.search); if(q.has('hide_empty')) hide=q.get('hide_empty')!=='0'; }catch(e){}
-var on=document.querySelector('.segp [data-filter].on'); if(on) range=on.getAttribute('data-filter')||'all';
+var hide=true;
+try{ var sv=localStorage.getItem(KEY); if(sv==='0') hide=false; }catch(e){}
+var range='today';
+function syncRange(){ var on=document.querySelector('.segp [data-filter].on'); if(on) range=on.getAttribute('data-filter')||'all'; }
 function inRange(ts){
   var now=Date.now()/1000;
   if(range==='week') return (now-ts)<=7*86400;
@@ -4705,6 +4816,8 @@ function inRange(ts){
   return true;
 }
 function refresh(){
+  var chip=document.getElementById('hide-empty'); if(!chip) return;
+  syncRange();
   chip.classList.toggle('on',hide); chip.setAttribute('aria-pressed',hide?'true':'false');
   var shown=0, hidden=0, total=0;
   document.querySelectorAll("[data-rec='s']").forEach(function(c){
@@ -4724,17 +4837,20 @@ function refresh(){
   document.querySelectorAll('[data-spd-range]').forEach(function(b){ b.hidden=b.getAttribute('data-spd-range')!==range; });
   if(hide){ document.querySelectorAll('#connlog-panel .more-fold').forEach(function(d){ d.open=true; }); }
 }
-chip.addEventListener('click',function(){
-  hide=!hide;
-  try{ localStorage.setItem(KEY,hide?'1':'0'); }catch(e){}
-  refresh();
-});
 document.addEventListener('click',function(ev){
+  var c=ev.target.closest&&ev.target.closest('#hide-empty');
+  if(c){
+    hide=!hide;
+    try{ localStorage.setItem(KEY,hide?'1':'0'); }catch(e){}
+    refresh();
+    return;
+  }
   var t=ev.target.closest&&ev.target.closest('[data-filter]');
   if(!t) return;
   range=t.getAttribute('data-filter')||'all';
   setTimeout(refresh,0);
 });
+window.TSUSB_INIT_CONNLOG=refresh;
 refresh();
 })();"""
 

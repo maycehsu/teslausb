@@ -111,11 +111,30 @@ function mapUrl(e){return 'https://www.google.com/maps?q='+e.lat+','+e.lon}
 
 var app=$('#camapp'), listCache=null, filter='all';
 /* ------------------------------------------------ list */
+var CAM_CACHE_KEY='tsusb_cam_v1';
+function camSkeleton(){
+  return '<div class="sk-grid2">'+
+    '<div class="sk-card"><div class="sk-box" style="height:96px"></div><div class="sk-line w70" style="margin-top:10px"></div><div class="sk-line sm w50" style="margin-top:6px"></div></div>'+
+    '<div class="sk-card"><div class="sk-box" style="height:96px"></div><div class="sk-line w60" style="margin-top:10px"></div><div class="sk-line sm w40" style="margin-top:6px"></div></div>'+
+    '</div>';
+}
 function showList(){
   stopPlayer();
-  app.innerHTML='<div class="tabs" id="tabs"></div><div id="evs"><div class="empty">載入中…</div></div>';
-  var p=listCache?Promise.resolve(listCache):fetch('/api/cam/events',{cache:'no-store'}).then(function(r){return r.json()});
-  p.then(function(j){listCache=j; renderList(j)}).catch(function(e){$('#evs').innerHTML='<div class="err">讀取事件失敗：'+esc(e)+'</div>'});
+  app.innerHTML='<div class="tabs" id="tabs"></div><div id="evs">'+camSkeleton()+'</div>';
+  var cached=listCache;
+  if(!cached){ try{ var raw=sessionStorage.getItem(CAM_CACHE_KEY); if(raw) cached=JSON.parse(raw); }catch(e){} }
+  if(cached){ listCache=cached; renderList(cached); }
+  fetch('/api/cam/events',{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}).then(function(j){
+    var prev=null; try{ prev=sessionStorage.getItem(CAM_CACHE_KEY); }catch(e){}
+    var next=JSON.stringify(j);
+    listCache=j;
+    try{ sessionStorage.setItem(CAM_CACHE_KEY, next); }catch(e){}
+    if(!cached || prev!==next){ if(!/^#e=/.test(location.hash)) renderList(j); }
+  }).catch(function(e){
+    if(cached) return;
+    $('#evs').innerHTML='<div class="async-err"><p>讀取事件失敗：'+esc(e)+'</p><button type="button" class="btn primary" id="cam-retry">重新載入</button></div>';
+    var rb=$('#cam-retry'); if(rb) rb.onclick=showList;
+  });
 }
 function renderList(j){
   var evs=j.events||[], cnt={all:evs.length,sentry:0,saved:0,recent:0};
@@ -419,14 +438,22 @@ def _storage_bar():
             "%s</div><a href='/manage'>儲存空間 ›</a></div>" % (left, bar))
 
 
-def cam_page(css, esc, root, origin_note=""):
+def cam_chrome_html():
+    return _storage_bar()
+
+
+def cam_page(css, esc, root, origin_note="", async_shell=False):
     import ui_shell as UI
+    if async_shell:
+        chrome = "<div id='cam-chrome' data-async-url='/web/partial/cam' data-cache-key='cam'>" + UI.skeleton_cam_chrome() + "</div>"
+    else:
+        chrome = _storage_bar()
     doc = ("<!doctype html><html lang='zh-Hant'><head><meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'><meta name='color-scheme' content='dark'>"
             "<meta name='theme-color' content='#0b0f14'><title>行車紀錄 · TeslaUSB</title><style>" + css + CAM_CSS + "</style></head><body><main>"
             "<header class='top'><div><h1>🎥 行車紀錄</h1><div class='sub'>直接讀取 Server 上的影片，不需要上傳 · 多鏡頭同步播放</div></div>"
             "<nav class='nav'><a href='/'>監控</a><a class='on' href='/cam'>行車紀錄</a></nav></header>"
-            + _storage_bar() +
+            + chrome +
             "<div id='camapp'></div>"
             "<footer>影片資料夾：" + esc(root) + "（唯讀）。時間為台北時間；鏡頭時間以檔名為準，各段長度讀自 MP4。" + origin_note + "</footer>"
             "</main><script>" + CAM_JS + "</script></body></html>")

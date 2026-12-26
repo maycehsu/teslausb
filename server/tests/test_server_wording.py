@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.join(SERVER_ROOT, "app"))
 import manage as MG  # noqa: E402
 import teslausb_web as WEB  # noqa: E402
 
-PAGES = ("/", "/fragment/overview", "/cam", "/diagnostics", "/diagnostics?level=advanced", "/settings",
+PAGES = ("/", "/web/partial/overview", "/fragment/overview", "/cam", "/web/partial/cam", "/diagnostics", "/web/partial/diagnostics", "/diagnostics?level=advanced", "/web/partial/diagnostics?level=advanced", "/settings", "/web/partial/settings",
          "/manage/storage", "/fragment/live")
 NAS_RE = re.compile(r"\bNAS\b|DS918", re.I)
 
@@ -73,7 +73,7 @@ class ServerWordingTest(unittest.TestCase):
             hits = [html[max(0, m.start() - 50):m.end() + 50] for m in NAS_RE.finditer(html)]
             self.assertEqual(hits, [], (path, hits[:5]))
         self.assertGreaterEqual(checked, 5)
-        _, home = self.get("/")
+        _, home = self.get("/web/partial/overview")
         self.assertIn("Pi Zero 2 W · Server", home)
         self.assertIn("<span class='lk-t'>Server</span>", home)
 
@@ -100,16 +100,16 @@ class ServerWordingTest(unittest.TestCase):
                 self.assertNotIn("volume", json.loads(body))
             MG._SIZE_CACHE.clear()
             os.environ["ARCHIVE_QUOTA_GB"] = "500"
-            _, settings = self.get("/settings")
+            _, settings = self.get("/web/partial/settings")
             self.assertIn("儲存配額", settings)
             self.assertIn("500.0 GB", settings)
             self.assertIn("剩餘配額", settings)
             os.environ.pop("ARCHIVE_QUOTA_GB", None)
             MG._SIZE_CACHE.clear()
-            _, settings = self.get("/settings")
+            _, settings = self.get("/web/partial/settings")
             self.assertNotIn("剩餘配額", settings)
             self.assertIn("TeslaCam 合計", settings)
-            _, cam = self.get("/cam")
+            _, cam = self.get("/web/partial/cam")
             self.assertIn("已用", cam)
             self.assertNotIn("剩餘 ", cam)
         finally:

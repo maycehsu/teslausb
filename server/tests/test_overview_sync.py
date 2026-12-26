@@ -43,8 +43,8 @@ def _txt(x):
 class OverviewDiagnosticsSyncTest(PwaDashboardTest):
     def test_recent_activity_uses_same_status_as_session_cards(self):
         with mock.patch.object(WEB, "_sessions_safe", return_value=SESSIONS):
-            ov = self.req("GET", "/")[2].decode()
-            dg = self.req("GET", "/diagnostics")[2].decode()
+            ov = self.req("GET", "/web/partial/overview")[2].decode()
+            dg = self.req("GET", "/web/partial/diagnostics")[2].decode()
         minis = re.findall(r"<a class='mini'[^>]*>.*?</a>", ov, re.S)
         cards = [c for c in re.split(r"(?=<div class='scard)", dg) if c.startswith("<div class='scard'")]
         self.assertEqual(len(minis), len(SESSIONS))
@@ -62,7 +62,7 @@ class OverviewDiagnosticsSyncTest(PwaDashboardTest):
 
     def test_latest_sync_shortcut_uses_overall_status(self):
         with mock.patch.object(WEB, "_sessions_safe", return_value=SESSIONS):
-            ov = self.req("GET", "/")[2].decode()
+            ov = self.req("GET", "/web/partial/overview")[2].decode()
         shorts = [_txt(a) for a in re.findall(r"<a class='short'.*?</a>", ov, re.S)]
         sync = [x for x in shorts if "最近一次同步" in x]
         self.assertEqual(len(sync), 1)

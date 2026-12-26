@@ -119,10 +119,10 @@ class RecentServerTest(unittest.TestCase):
             self.assertIn(s, html)
         self.assertNotIn("NAS", html)
         self.assertNotIn("DS918", html)
-        code, cam = req(self.base + "/cam")
+        code, cam = req(self.base + "/web/partial/cam")
         self.assertEqual(code, 200)
         self.assertIn("href='/cam/recent'", cam)
-        code, home = req(self.base + "/")
+        code, home = req(self.base + "/web/partial/overview")
         self.assertIn("href='/cam/recent'", home)
 
     def test_page_module_wording(self):

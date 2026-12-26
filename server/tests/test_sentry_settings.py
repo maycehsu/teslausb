@@ -131,10 +131,13 @@ class SentryHttpTest(unittest.TestCase):
         self.assertEqual(poll["sentry_settings"]["sentry_min_battery_pct"], 30)
 
     def test_settings_page_card(self):
-        code, html = self.req("GET", "/settings")
+        code_sh, sh = self.req("GET", "/settings")
+        self.assertEqual(code_sh, 200)
+        self.assertIn("/web/control/sentry", sh)
+        code, html = self.req("GET", "/web/partial/settings")
         self.assertEqual(code, 200)
         for needle in ("傳輸與哨兵模式", "傳輸時開啟哨兵", "電量低於此值不開哨兵", "id='sentry-on'", "id='sentry-pct'",
-                       "/web/control/sentry", "id='sentry-sync'", "sentrySave()"):
+                       "id='sentry-sync'", "sentrySave()"):
             self.assertIn(needle, html, needle)
 
 

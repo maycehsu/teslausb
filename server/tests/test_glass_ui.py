@@ -61,7 +61,7 @@ class GlassPagesTest(PwaDashboardTest):
             self.assertIn("#F2F2F7", html, path)
 
     def test_overview_hero_kpis_and_shortcuts(self):
-        html = self.req("GET", "/")[2].decode()
+        html = self.req("GET", "/web/partial/overview")[2].decode()
         main = html.split("id='helpsheet'")[0]
         for needle in ("class='hero'", "TeslaUSB", "Pi Zero 2 W · Server", "class='kpi3'", "TeslaCam 已用",
                        "最近活動", "class='short4'", "影片庫", "連線診斷", "最近一次同步", "系統設定", "id='pausebtn'"):
@@ -69,7 +69,7 @@ class GlassPagesTest(PwaDashboardTest):
         self.assertEqual(main.count("class='short'"), 4)
 
     def test_diagnostics_summary_filter_and_advanced_link(self):
-        html = self.req("GET", "/diagnostics")[2].decode()
+        html = self.req("GET", "/web/partial/diagnostics")[2].decode()
         for needle in ("class='sumcard'", "data-filter='all'", "data-filter='week'", "data-filter='today'",
                        "連線階段紀錄", "Wi-Fi 訊號紀錄", "level=advanced"):
             self.assertIn(needle, html, needle)

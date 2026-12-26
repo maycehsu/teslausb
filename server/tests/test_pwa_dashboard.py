@@ -99,21 +99,27 @@ class PwaDashboardTest(unittest.TestCase):
             self.assertNotIn("<nav class='nav'>", html, path)
 
     def test_overview_is_clean_and_settings_holds_details(self):
-        home = self.req("GET", "/")[2].decode()
+        shell = self.req("GET", "/")[2].decode()
+        self.assertIn("data-src='/fragment/overview'", shell)
+        self.assertIn("data-async-url='/web/partial/overview'", shell)
+        self.assertNotIn("由 NAS 直接量測", shell.split("id='helpsheet'")[0])
+        home = self.req("GET", "/web/partial/overview")[2].decode()
         self.assertIn("id='pausebtn'", home)
-        self.assertIn("data-src='/fragment/overview'", home)
-        self.assertNotIn("由 NAS 直接量測", home.split("id='helpsheet'")[0])
         self.assertNotIn("id='gallery'", home)          # chime editor lives in settings
         self.assertNotIn("connlog-panel", home)         # raw connectivity log lives in diagnostics
-        st = self.req("GET", "/settings")[2].decode()
+        st_shell = self.req("GET", "/settings")[2].decode()
+        self.assertIn("data-async-url='/web/partial/settings'", st_shell)
+        st = self.req("GET", "/web/partial/settings")[2].decode()
         self.assertIn("上傳控制", st)
         self.assertIn("Pi Daemon", st)
         self.assertIn("鎖車音效", st)
         self.assertIn("排除上傳清單", st)
         self.assertIn("儲存空間", st)
         cam = self.req("GET", "/cam")[2].decode()
-        self.assertIn("cambar", cam)
+        self.assertIn("data-async-url='/web/partial/cam'", cam)
         self.assertIn("/api/cam/events", cam)
+        cam_chrome = self.req("GET", "/web/partial/cam")[2].decode()
+        self.assertIn("cambar", cam_chrome)
 
     def test_diagnostics_levels_and_legacy_routes(self):
         now = time.time()
@@ -122,12 +128,12 @@ class PwaDashboardTest(unittest.TestCase):
             {"id": "p-2", "seq": 2, "ts_epoch": now - 15, "tier": "advanced", "step": "wifi_rssi_update", "ssid": "Home", "rssi_dbm": -66, "detail": "ADV_MARK_PWA"},
             {"id": "p-3", "seq": 3, "ts_epoch": now - 10, "tier": "basic", "step": "error", "failed_step": "nas_connected", "ssid": "Home", "error": "NAS timeout"},
         ])
-        basic = self.req("GET", "/diagnostics")[2].decode()
+        basic = self.req("GET", "/web/partial/diagnostics")[2].decode()
         self.assertIn("上次斷線步驟：連上 Server", basic)
         self.assertIn("class='scard", basic)
         self.assertIn("Home", basic)
         self.assertNotIn("ADV_MARK_PWA", basic)
-        adv = self.req("GET", "/diagnostics?level=advanced")[2].decode()
+        adv = self.req("GET", "/web/partial/diagnostics?level=advanced")[2].decode()
         self.assertIn("ADV_MARK_PWA", adv)
         self.assertEqual(self.req("GET", "/web/connectivity-logs")[0], 200)
         self.assertIn("ADV_MARK_PWA", self.req("GET", "/fragment/live?conn_level=advanced")[2].decode())
@@ -187,25 +193,25 @@ class PwaDashboardTest(unittest.TestCase):
             c._conn.commit()
         self.assertFalse(c.get_daemon_status()["connected"])
         self.assertTrue(c.get_daemon_status()["tailscale_online"])
-        for path in ("/", "/fragment/overview"):
+        for path in ("/web/partial/overview", "/fragment/overview"):
             html = self.req("GET", path)[2].decode()
             self.assertEqual(self._pills(html), {"Pi": "離線", "Tailscale": "離線", "Server": "未連線"}, path)
             strip = html.split("<div class='hero'>", 1)[1].split("<div id='livepanel'>", 1)[0]
             self.assertNotIn("OldWifi", strip, path)
             self.assertNotIn("teslausb-test", strip, path)
-        diag = self.req("GET", "/diagnostics")[2].decode()
+        diag = self.req("GET", "/web/partial/diagnostics")[2].decode()
         self.assertIn("<span class='il'>Tailscale</span><span class='iv'>離線</span>", diag)
 
     def test_status_strip_daemon_connected(self):
         c = self.srv.control
         c.update_heartbeat({"daemon_version": "t", "current_ssid": "LiveWifi", "tailscale_online": True})
         self.assertTrue(c.get_daemon_status()["connected"])
-        html = self.req("GET", "/")[2].decode()
+        html = self.req("GET", "/web/partial/overview")[2].decode()
         self.assertEqual(self._pills(html), {"Pi": "線上", "Tailscale": "線上", "Server": "已連線"})
         self.assertIn("LiveWifi", html)
         # connected daemon reporting Tailscale offline -> Tailscale pill offline, Pi/NAS still live
         c.update_heartbeat({"tailscale_online": False})
-        html = self.req("GET", "/")[2].decode()
+        html = self.req("GET", "/web/partial/overview")[2].decode()
         self.assertEqual(self._pills(html), {"Pi": "線上", "Tailscale": "離線", "Server": "已連線"})
 
     def test_archive_quota(self):
@@ -226,14 +232,14 @@ class PwaDashboardTest(unittest.TestCase):
             self.assertGreaterEqual(q["used"], 5 * 1024 * 1024)
             self.assertAlmostEqual(q["pct"], round(100.0 * q["used"] / (500 * 1024 ** 3), 2))
             self.assertNotIn("volume", st)   # host disk size is never exposed
-            for path in ("/cam", "/settings", "/manage/storage"):
+            for path in ("/web/partial/cam", "/web/partial/settings", "/manage/storage"):
                 html = self.req("GET", path)[2].decode()
                 self.assertIn("已用", html, path)
                 self.assertIn("500.0 GB", html, path)
             os.environ.pop("ARCHIVE_QUOTA_GB", None)
             st = json.loads(self.req("GET", "/api/storage")[2])
             self.assertIsNone(st["quota"])
-            self.assertNotIn("儲存配額", self.req("GET", "/settings")[2].decode())
+            self.assertNotIn("儲存配額", self.req("GET", "/web/partial/settings")[2].decode())
             os.environ["ARCHIVE_QUOTA_GB"] = "abc"
             self.assertIsNone(json.loads(self.req("GET", "/api/storage")[2])["quota"])
         finally:
@@ -257,9 +263,9 @@ class PwaDashboardTest(unittest.TestCase):
             {"id": "c-5", "seq": 5, "ts_epoch": now - 10, "tier": "basic", "step": "error", "failed_step": "nas_connected",
              "error": "Permission denied (publickey) RAW_AUTH"},
         ])
-        bhtml = self.req("GET", "/diagnostics")[2].decode()
+        bhtml = self.req("GET", "/web/partial/diagnostics")[2].decode()
         self.assertIn("class='scard", bhtml)
-        html = self.req("GET", "/diagnostics?level=advanced")[2].decode()   # raw per-event categories live in Advanced
+        html = self.req("GET", "/web/partial/diagnostics?level=advanced")[2].decode()   # raw per-event categories live in Advanced
         log = html.split("id='connlog-panel'", 1)[1].split("<div class='sect'><h2>Wi-Fi", 1)[0]
         summaries = re.findall(r"<summary>(.*?)</summary>", log, re.S)
         labels = [re.sub(r"<[^>]+>", "|", x) for x in summaries]

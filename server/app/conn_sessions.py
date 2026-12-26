@@ -750,8 +750,7 @@ def collect(ctrl, data, level="all", limit=None, now=None):
     """
     if ctrl is not None and hasattr(ctrl, "list_connection_sessions"):
         try:
-            sessions = sync_connection_sessions(ctrl, data, now=now)
-            return sessions[:limit] if limit else sessions
+            return sync_connection_sessions(ctrl, data, now=now, summary_only=False, limit=limit)
         except Exception:
             pass
     events = ctrl.list_connectivity_events(level="all", limit=500) if ctrl is not None else []
@@ -1705,26 +1704,79 @@ def _assign_sources(src, sessions_sorted):
     return out
 
 
-def sync_connection_sessions(ctrl, data, now=None, force=False):
-    """Update connection_sessions from new inputs and return all persisted sessions (newest first)."""
+def make_session_summary(payload):
+    if not isinstance(payload, dict):
+        return {}
+    s = {k: v for k, v in payload.items() if k != "events"}
+    s["event_count"] = len(payload.get("events") or [])
+    return s
+
+
+def _fast_inputs_sig(meta, data, dc, ds):
+    import hashlib, json
+    ds = ds or {}
+    live = {k: ds.get(k) for k in ("current_ssid", "signal_dbm", "tailscale_online", "upload_state",
+                                   "tailscale_path", "tailscale_path_derp")} if dc else None
+    nas_digest = [
+        (ns.get("start"), ns.get("end"), ns.get("bytes"), ns.get("files"), ns.get("status"))
+        for ns in ((data or {}).get("sessions") or [])
+        if _f(ns.get("start")) is not None
+    ]
+    cur_plans = _plans_from_data(data)
+    if cur_plans is None:
+        plans_digest = None
+    else:
+        plans_digest = [
+            (p.get("received"), p.get("created"), len(p.get("files") or []))
+            for p in cur_plans
+        ]
+    marks_digest = sorted(
+        (k, v) for k, v in ((data or {}).get("marks") or {}).items() if v is not None
+    )
+    blob = json.dumps([meta, nas_digest, plans_digest, marks_digest, dc, live], sort_keys=True, default=str)
+    return hashlib.sha1(blob.encode("utf-8")).hexdigest()
+
+
+def sync_connection_sessions(ctrl, data, now=None, force=False, summary_only=False, limit=None):
+    """Update connection_sessions from new inputs and return persisted sessions (newest first)."""
     now = float(now if now is not None else time.time())
     data = data or {}
     dc = ds = None
-    gaps = None
-    try:
-        gaps = ctrl.get_presence_gaps()
-    except Exception:
-        gaps = None
     try:
         ds = ctrl.get_daemon_status() or {}
         dc = bool(ds.get("connected"))
     except Exception:
         dc, ds = None, None
+    meta = ctrl.get_session_inputs_meta() if hasattr(ctrl, "get_session_inputs_meta") else None
+    fast_sig = _fast_inputs_sig(meta, data, dc, ds) if meta is not None else None
+    if (
+        not force
+        and meta is not None
+        and meta.get("sess_count", 0) > 0
+        and hasattr(ctrl, "get_session_fast_sig")
+        and ctrl.get_session_fast_sig() == fast_sig
+    ):
+        if summary_only and hasattr(ctrl, "list_connection_session_summaries"):
+            rows = ctrl.list_connection_session_summaries(limit=limit)
+            return [_refresh_live(r["summary"], now) for r in rows]
+        rows = ctrl.list_connection_sessions(limit=limit)
+        return [_refresh_live(r["payload"], now) for r in rows]
+    gaps = None
+    try:
+        gaps = ctrl.get_presence_gaps()
+    except Exception:
+        gaps = None
     stored = ctrl.list_connection_sessions()
     src = _merge_sources(ctrl, data, gaps)
     sig = _sources_sig(src, dc, ds)
     if not force and stored and ctrl.get_session_sync_sig() == sig:
-        return [_refresh_live(r["payload"], now) for r in stored]
+        if fast_sig is not None and hasattr(ctrl, "set_session_fast_sig"):
+            ctrl.set_session_fast_sig(fast_sig)
+        if summary_only and hasattr(ctrl, "list_connection_session_summaries"):
+            rows = ctrl.list_connection_session_summaries(limit=limit)
+            return [_refresh_live(r["summary"], now) for r in rows]
+        out = [_refresh_live(r["payload"], now) for r in stored]
+        return out[:limit] if limit else out
 
     plans = src["plans"] if src.get("plans_known") else None
     fresh = build_sessions(src["events"], src["nas"], src["marks"], dc, now=now, limit=None,
@@ -1781,8 +1833,47 @@ def sync_connection_sessions(ctrl, data, now=None, force=False):
         ctrl.upsert_connection_sessions(records)
     ctrl.set_session_sources(src)
     ctrl.set_session_sync_sig(sig)
-    out = ctrl.list_connection_sessions()
+    if hasattr(ctrl, "get_session_inputs_meta") and hasattr(ctrl, "set_session_fast_sig"):
+        meta_after = ctrl.get_session_inputs_meta()
+        ctrl.set_session_fast_sig(_fast_inputs_sig(meta_after, data, dc, ds))
+    if summary_only and hasattr(ctrl, "list_connection_session_summaries"):
+        rows = ctrl.list_connection_session_summaries(limit=limit)
+        return [_refresh_live(r["summary"], now) for r in rows]
+    out = ctrl.list_connection_sessions(limit=limit)
     return [_refresh_live(r["payload"], now) for r in out]
+
+
+def list_session_summaries(ctrl, data, limit=None, now=None):
+    """Fast persisted session summaries (no raw events list) for overview and /diagnostics cards."""
+    if ctrl is not None and hasattr(ctrl, "list_connection_session_summaries"):
+        try:
+            return sync_connection_sessions(ctrl, data, now=now, summary_only=True, limit=limit)
+        except Exception:
+            pass
+    sessions = collect(ctrl, data, limit=limit, now=now)
+    return [make_session_summary(s) for s in sessions]
+
+
+def latest_session(ctrl, data, now=None):
+    """Fast read of ONLY the newest single session summary (for / overview)."""
+    rows = list_session_summaries(ctrl, data, limit=1, now=now)
+    return rows[0] if rows else None
+
+
+def get_session_detail(ctrl, session_id, data=None, now=None):
+    """Fetch full detail payload (including events timeline) for ONE session by session_id."""
+    if ctrl is None or not hasattr(ctrl, "get_connection_session"):
+        return None
+    now = float(now if now is not None else time.time())
+    if data is not None:
+        try:
+            sync_connection_sessions(ctrl, data, now=now, summary_only=True, limit=1)
+        except Exception:
+            pass
+    rec = ctrl.get_connection_session(session_id)
+    if rec is None:
+        return None
+    return _refresh_live(rec["payload"], now)
 
 
 def backfill_connection_sessions(ctrl, data=None, now=None):

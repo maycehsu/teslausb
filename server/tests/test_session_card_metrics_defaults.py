@@ -118,10 +118,10 @@ class DefaultsTest(unittest.TestCase):
         self.assertIn("class='hide-empty-chip on' id='hide-empty' aria-pressed='true'", head)
         self.assertIn("var hide=true", WEB.SPEED_STATS_JS)
         self.assertIn("if(sv==='0') hide=false", WEB.SPEED_STATS_JS)  # saved "off" preference still respected
-        self.assertIn("hide_empty", WEB.SPEED_STATS_JS)
+        self.assertIn("hide-empty", WEB.SPEED_STATS_JS)
 
     def test_range_defaults_today(self):
-        code, body = self.get("/diagnostics")
+        code, body = self.get("/web/partial/diagnostics")
         self.assertEqual(code, 200)
         self.assertIn("<button type='button' class='on' data-filter='today'>今天</button>", body)
         self.assertNotIn("class='on' data-filter='all'", body)

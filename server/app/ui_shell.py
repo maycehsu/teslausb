@@ -232,16 +232,44 @@ if(bar){
 }
 var dv=document.getElementById('detailview'), body=document.getElementById('dv-body'), title=document.getElementById('dv-title');
 var lastFocus=null;
+var detailCache={};
+var detailReqId=0;
+function detailSkeleton(){
+ return "<div class='sk-stack'><div class='sk-card'><div class='sk-row'><div class='sk-ico'></div><div style='flex:1'><div class='sk-line w60'></div><div class='sk-line w40' style='margin-top:8px'></div></div></div></div>"+
+  "<div class='sk-card'><div class='sk-line w80'></div><div class='sk-line w60' style='margin-top:12px'></div><div class='sk-line w70' style='margin-top:12px'></div><div class='sk-line w50' style='margin-top:12px'></div></div>"+
+  "<div class='sk-card'><div class='sk-line w90'></div><div class='sk-line w75' style='margin-top:12px'></div></div></div>";
+}
+function loadDetailUrl(url, live){
+ var rid=++detailReqId;
+ if(!live && detailCache[url]){ body.innerHTML=detailCache[url]; return; }
+ body.innerHTML=detailSkeleton();
+ fetch(url,{cache:'no-store'}).then(function(r){
+  if(!r.ok) throw new Error('HTTP '+r.status);
+  return r.text();
+ }).then(function(html){
+  if(rid!==detailReqId) return;
+  if(!live) detailCache[url]=html;
+  body.innerHTML=html;
+ }).catch(function(){
+  if(rid!==detailReqId) return;
+  body.innerHTML="<div class='async-err'><p>無法載入連線詳情，請稍後重試。</p><button type='button' class='btn primary' data-dv-retry='1'>重新載入</button></div>";
+  var rb=body.querySelector('[data-dv-retry]');
+  if(rb) rb.addEventListener('click',function(){ loadDetailUrl(url, live); });
+ });
+}
 function openDetail(card){
  if(!dv)return;
- var tpl=card.querySelector('.dtpl'); if(!tpl)return;
- body.innerHTML=tpl.innerHTML;
+ var tpl=card.querySelector('.dtpl');
+ var url=card.getAttribute('data-detail-url');
+ if(!tpl && !url)return;
  title.textContent=card.getAttribute('data-dv-title')||'詳情';
  lastFocus=card;
  dv.classList.add('open'); dv.setAttribute('aria-hidden','false'); document.body.classList.add('dv-open');
  dv.scrollTop=0;
  try{history.pushState({dv:1},'');}catch(e){}
  var bk=dv.querySelector('.dv-back'); if(bk)bk.focus({preventScroll:true});
+ if(tpl){ body.innerHTML=tpl.innerHTML; }
+ else { loadDetailUrl(url, card.classList.contains('live')); }
 }
 function closeDetail(fromPop){
  if(!dv||!dv.classList.contains('open'))return;
@@ -296,8 +324,62 @@ function applyFilter(f){
  document.querySelectorAll('.more-fold').forEach(function(d){ if(f!=='all')d.open=true; });
 }
 document.addEventListener('click',function(ev){var t=ev.target.closest&&ev.target.closest('[data-filter]'); if(t)applyFilter(t.getAttribute('data-filter'))});
+window.TSUSB_APPLY_FILTER=applyFilter;
 /* /diagnostics opens on 今天 */
 if(document.querySelector(".segp [data-filter='today']")){applyFilter('today');}
+/* background async page hydration with sessionStorage stale-while-revalidate */
+var CACHE_PFX='tsusb_p_v1_';
+function hydrateEl(el, key, fromCache){
+ if(key==='diagnostics'){
+  var on=document.querySelector('.segp [data-filter].on');
+  applyFilter(on?(on.getAttribute('data-filter')||'today'):'today');
+  if(typeof window.TSUSB_INIT_CONNLOG==='function') window.TSUSB_INIT_CONNLOG();
+ }
+ if(key==='overview'){
+  var st=document.getElementById('stamp');
+  if(st && !fromCache){ var t=new Date(), p2=function(n){return (n<10?'0':'')+n;}; st.textContent='更新於 '+p2(t.getHours())+':'+p2(t.getMinutes())+':'+p2(t.getSeconds()); }
+  if(typeof window.rtApply==='function') window.rtApply();
+ }
+ if(key==='settings'){
+  if(typeof window.sentryDim==='function') window.sentryDim();
+  if(typeof window.wifiInit==='function') window.wifiInit();
+ }
+ if(typeof window.rtApply==='function') window.rtApply();
+}
+function loadAsyncBox(el){
+ var url=el.getAttribute('data-async-url');
+ var key=el.getAttribute('data-cache-key')||url;
+ if(!url) return;
+ var cached=null;
+ try{ cached=sessionStorage.getItem(CACHE_PFX+key); }catch(e){}
+ if(cached){
+  el.innerHTML=cached;
+  el.setAttribute('data-hydrated','cache');
+  hydrateEl(el, key, true);
+ }
+ var ctrl=typeof AbortController!=='undefined'?new AbortController():null;
+ var timer=ctrl?setTimeout(function(){ctrl.abort();},15000):null;
+ fetch(url,{cache:'no-store',signal:ctrl?ctrl.signal:undefined}).then(function(r){
+  if(timer) clearTimeout(timer);
+  if(!r.ok) throw new Error('HTTP '+r.status);
+  return r.text();
+ }).then(function(html){
+  if(html!==cached){
+   el.innerHTML=html;
+   try{ sessionStorage.setItem(CACHE_PFX+key, html); }catch(e){}
+  }
+  el.setAttribute('data-hydrated','fresh');
+  hydrateEl(el, key, false);
+ }).catch(function(){
+  if(timer) clearTimeout(timer);
+  if(cached) return;
+  el.innerHTML="<div class='async-err'><p>載入資料失敗，請確認連線後重試。</p><button type='button' class='btn primary' data-async-retry='1'>重新載入</button></div>";
+  var rb=el.querySelector('[data-async-retry]');
+  if(rb) rb.addEventListener('click',function(){ loadAsyncBox(el); });
+ });
+}
+window.TSUSB_LOAD_ASYNC=loadAsyncBox;
+document.querySelectorAll('[data-async-url]').forEach(loadAsyncBox);
 })();</script>"""
 
 
@@ -608,6 +690,21 @@ body.help-open,body.dv-open{overflow:hidden}
 .pbtn{background:var(--bluebg)!important;color:var(--accent)!important;border:0!important}
 .storage .panel,.storage{border-radius:20px}
 @media (max-width:380px){.kpi3 .kv,.mgrid .mv{font-size:19px}.lk .lk-s{display:none}.rc-stats span{font-size:12px}}
+/* ---- Liquid Glass skeleton & async error ---- */
+@keyframes skpulse{0%,100%{opacity:.45}50%{opacity:.95}}
+.sk-stack{display:flex;flex-direction:column;gap:12px}
+.sk-card{background:var(--panel);border-radius:var(--card-r);box-shadow:var(--card-sh);padding:16px}
+.sk-row{display:flex;align-items:center;gap:12px}
+.sk-ico{width:36px;height:36px;border-radius:11px;background:#E5E5EA;flex:none;animation:skpulse 1.3s ease-in-out infinite}
+.sk-line{height:12px;border-radius:999px;background:#E5E5EA;animation:skpulse 1.3s ease-in-out infinite}
+.sk-line.lg{height:22px}.sk-line.sm{height:10px}
+.sk-line.w30{width:30%}.sk-line.w40{width:40%}.sk-line.w50{width:50%}.sk-line.w60{width:60%}.sk-line.w70{width:70%}.sk-line.w75{width:75%}.sk-line.w80{width:80%}.sk-line.w90{width:90%}
+.sk-grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:14px}
+.sk-grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.sk-box{height:58px;border-radius:14px;background:#EFEFF4;animation:skpulse 1.3s ease-in-out infinite}
+.async-err{background:var(--panel);border-radius:var(--card-r);box-shadow:var(--card-sh);padding:24px 18px;text-align:center}
+.async-err p{margin:0 0 14px;color:var(--mut);font-size:14px}
+.async-err .btn{padding:10px 20px;font-size:14px;min-height:40px;cursor:pointer}
 """
 
 _HEAD_RE = re.compile(r"</head>", re.I)
@@ -642,3 +739,43 @@ def decorate(doc, active, title, help_html="", extra_css="", subtitle_html=""):
     else:
         doc += tail
     return doc
+
+
+def skeleton_overview():
+    return (
+        "<div class='sk-stack' aria-busy='true' aria-label='載入總覽資料中'>"
+        "<div class='sk-card'><div class='sk-line lg w40'></div><div class='sk-line w60' style='margin-top:10px'></div>"
+        "<div class='sk-grid3'><div class='sk-box'></div><div class='sk-box'></div><div class='sk-box'></div></div></div>"
+        "<div class='sk-card'><div class='sk-line w40'></div><div class='sk-grid2' style='margin-top:12px'><div class='sk-box'></div><div class='sk-box'></div></div></div>"
+        "<div class='sk-grid2'><div class='sk-card'><div class='sk-line w60'></div><div class='sk-line sm w40' style='margin-top:10px'></div></div>"
+        "<div class='sk-card'><div class='sk-line w60'></div><div class='sk-line sm w40' style='margin-top:10px'></div></div></div>"
+        "</div>"
+    )
+
+
+def skeleton_diagnostics():
+    return (
+        "<div class='sk-stack' aria-busy='true' aria-label='載入診斷資料中'>"
+        "<div class='sk-card'><div class='sk-line w50'></div><div class='sk-grid3'><div class='sk-box'></div><div class='sk-box'></div><div class='sk-box'></div></div></div>"
+        "<div class='sk-card'><div class='sk-line w40'></div><div class='sk-line w80' style='margin-top:12px'></div><div class='sk-line w70' style='margin-top:10px'></div></div>"
+        "<div class='sk-card'><div class='sk-row'><div class='sk-ico'></div><div style='flex:1'><div class='sk-line w60'></div><div class='sk-line sm w40' style='margin-top:8px'></div></div></div></div>"
+        "<div class='sk-card'><div class='sk-row'><div class='sk-ico'></div><div style='flex:1'><div class='sk-line w50'></div><div class='sk-line sm w70' style='margin-top:8px'></div></div></div></div>"
+        "</div>"
+    )
+
+
+def skeleton_settings():
+    return (
+        "<div class='sk-stack' aria-busy='true' aria-label='載入設定中'>"
+        "<div class='sk-card'><div class='sk-line w40'></div><div class='sk-line w80' style='margin-top:12px'></div><div class='sk-line w60' style='margin-top:10px'></div></div>"
+        "<div class='sk-card'><div class='sk-line w50'></div><div class='sk-line w75' style='margin-top:12px'></div><div class='sk-line w60' style='margin-top:10px'></div></div>"
+        "<div class='sk-card'><div class='sk-line w40'></div><div class='sk-line w70' style='margin-top:12px'></div></div>"
+        "</div>"
+    )
+
+
+def skeleton_cam_chrome():
+    return (
+        "<div class='sk-card' style='margin-bottom:12px;padding:12px 16px' aria-busy='true'>"
+        "<div class='sk-line w60'></div><div class='sk-line sm w90' style='margin-top:8px'></div></div>"
+    )

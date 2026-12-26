@@ -264,7 +264,7 @@ class TeslaUSBServerTest(unittest.TestCase):
 
     # ---- 6. Web Dashboard HTML & same-origin UI control ----
     def test_dashboard_and_web_control(self):
-        code, html_body = self.req("GET", "/settings")   # upload control moved from / to /settings (Phase 1 tabs)
+        code, html_body = self.req("GET", "/web/partial/settings")   # upload control moved from / to /settings (Phase 1 tabs)
         self.assertEqual(code, 200)
         self.assertIn("上傳控制", html_body)
         self.assertIn("Pi Daemon", html_body)
