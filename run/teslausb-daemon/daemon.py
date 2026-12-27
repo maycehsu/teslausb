@@ -36,7 +36,8 @@ VALID_CATEGORIES = ("SavedClips", "SentryClips")
 EVENT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
 WIFI_MAX_BYTES = 2 * 1024 * 1024
 WIFI_PUSH_CHUNK = 64 * 1024
-CONN_LOG_MAX_EVENTS = 1000
+# Unacknowledged events are a durable outbox; never evict them to enforce a ring limit.
+CONN_LOG_MAX_EVENTS = 1000  # legacy configuration name (no longer drops unsent events)
 CONN_PUSH_BATCH = 100
 CONN_RSSI_DELTA_DBM = 5
 TS_PATH_PING_INTERVAL = 60.0     # how often to probe the Tailscale path (direct vs DERP relay) to the server
@@ -214,6 +215,12 @@ def atomic_write_text(path, content):
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
+        # The rename must survive power loss too, not only the file contents.
+        parent_fd = os.open(parent, os.O_RDONLY)
+        try:
+            os.fsync(parent_fd)
+        finally:
+            os.close(parent_fd)
     except Exception:
         try:
             os.unlink(tmp)
@@ -275,7 +282,10 @@ class _FileLock(object):
             self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
             fcntl.flock(self.fd, fcntl.LOCK_EX)
         except OSError:
+            if self.fd is not None:
+                os.close(self.fd)
             self.fd = None
+            raise
         return self
 
     def __exit__(self, *a):
@@ -897,6 +907,7 @@ class DaemonController:
         self.conn_state_file = os.path.join(self.state_dir, "connectivity_state.json")
         self.conn_lock_file = os.path.join(self.state_dir, "connectivity_events.lock")
         self.rsync_spool_file = os.path.join(self.state_dir, RSYNC_SPOOL_NAME)
+        self.rsync_spool_lock_file = os.path.join(self.state_dir, "rsync_events.lock")
         self._conn_lock = threading.RLock()
         try:
             self._node_id = re.sub(r"[^A-Za-z0-9._-]+", "-", socket.gethostname())[:40] or "teslausb"
@@ -2086,34 +2097,59 @@ class DaemonController:
 
     # ---- rsync (SSH) results recorded by archive-clips.sh ----
     def ingest_rsync_spool(self):
-        """Move rsync start/ok/fail records written by archive-clips.sh into the connectivity ring buffer."""
+        """Durably hand off spool records; a failed/crashed handoff is safe to replay.
+
+        The producer takes the same dedicated lock. Never lock the spool inode itself:
+        atomic replacement changes that inode. Stable IDs are persisted before delivery,
+        including for older spool records that did not yet have an ID.
+        """
         if not os.path.isfile(self.rsync_spool_file):
             return 0
-        with self._conn_lock:
-            try:
-                with open(self.rsync_spool_file, "r+", encoding="utf-8") as f:
-                    fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-                    lines = f.readlines()
-                    f.seek(0)
-                    f.truncate()
-                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-            except OSError as e:
-                LOG.debug("Could not read rsync spool: %s", e)
-                return 0
-        n = 0
-        for raw in lines:
-            try:
-                rec = json.loads(raw)
-            except ValueError:
-                continue
-            if not isinstance(rec, dict):
-                continue
-            self.record_rsync_result(rec.get("result"), rec.get("rc"), rec.get("log", ""), ts_epoch=rec.get("ts_epoch"),
-                                     duration=rec.get("duration_sec"))
-            n += 1
-        return n
+        with _FileLock(self.rsync_spool_lock_file, self.state_dir):
+            with open(self.rsync_spool_file, "r", encoding="utf-8") as f:
+                lines = f.readlines()
+            records = []
+            changed = False
+            for raw in lines:
+                try:
+                    rec = json.loads(raw)
+                    if not isinstance(rec, dict):
+                        raise ValueError("expected an object")
+                    if not rec.get("event_id"):
+                        rec["event_id"] = "rsync-" + uuid.uuid4().hex
+                        raw = json.dumps(rec, ensure_ascii=False) + "\n"
+                        changed = True
+                except (ValueError, TypeError):
+                    rec = None
+                records.append((raw, rec))
+            if changed:
+                atomic_write_text(self.rsync_spool_file, "".join(raw for raw, _ in records))
+            remaining = []
+            n = 0
+            for i, (raw, rec) in enumerate(records):
+                if rec is None:
+                    # Retain bad input for inspection without blocking later valid events.
+                    remaining.append(raw)
+                    LOG.warning("Retained malformed rsync spool record")
+                    continue
+                try:
+                    self.record_rsync_result(rec.get("result"), rec.get("rc"), rec.get("log", ""),
+                                             ts_epoch=rec.get("ts_epoch"), duration=rec.get("duration_sec"),
+                                             event_id=rec["event_id"])
+                except (ValueError, TypeError, OverflowError):
+                    remaining.append(raw)
+                    LOG.warning("Retained invalid rsync spool record")
+                    continue
+                except OSError:
+                    # Destination is not durable. Keep this and all later source records.
+                    remaining.extend(r for r, _ in records[i:])
+                    break
+                n += 1
+            if n:
+                atomic_write_text(self.rsync_spool_file, "".join(remaining))
+            return n
 
-    def record_rsync_result(self, result, rc, log_text="", ts_epoch=None, duration=None):
+    def record_rsync_result(self, result, rc, log_text="", ts_epoch=None, duration=None, event_id=None):
         result = str(result or "").lower()
         step = {"ok": "rsync_ok", "start": "rsync_start", "fail": "rsync_fail"}.get(result, "rsync_fail")
         try:
@@ -2140,7 +2176,7 @@ class DaemonController:
             detail = "rsync (SSH) started"
         return self.emit_connectivity_event("basic", step, detail=detail, error=error, meta=meta,
                                             failed_step="rsync" if step == "rsync_fail" else None,
-                                            ts_epoch=ts_epoch)
+                                            ts_epoch=ts_epoch, event_id=event_id)
 
     # ---- Sentry Mode on/off results recorded by awake_start / awake_stop ----
     def record_sentry_result(self, action, result, reason=""):
@@ -2159,17 +2195,21 @@ class DaemonController:
                                             error=detail if result == "fail" else None,
                                             meta={"action": action, "result": result})
 
-    # ---- Structured connectivity event ring buffer (offline-safe under STATE_DIR) ----
+    # ---- Durable connectivity event outbox (offline-safe under STATE_DIR) ----
     def _conn_file_lock(self):
         return _FileLock(self.conn_lock_file, self.state_dir)
 
     def _read_conn_state(self):
-        st = read_json(self.conn_state_file, None)
-        if not isinstance(st, dict):
+        try:
+            with open(self.conn_state_file, "r", encoding="utf-8") as f:
+                st = json.load(f)
+        except FileNotFoundError:
             return {"seq": 0, "acked_seq": 0}
+        if not isinstance(st, dict):
+            raise ValueError("invalid connectivity state")
         return {
-            "seq": int(st.get("seq", 0)),
-            "acked_seq": int(st.get("acked_seq", 0)),
+            "seq": max(0, int(st.get("seq", 0)), int(st.get("acked_seq", 0))),
+            "acked_seq": max(0, int(st.get("acked_seq", 0))),
         }
 
     def _write_conn_state(self, st):
@@ -2186,18 +2226,29 @@ class DaemonController:
         failed_step=None,
         meta=None,
         ts_epoch=None,
+        event_id=None,
     ):
-        """Append one structured connectivity event to STATE_DIR bounded ring buffer."""
+        """Durably enqueue one event, or raise so the producer can retry/fall back."""
+        if event_id is not None and (not isinstance(event_id, str) or not EVENT_ID_RE.fullmatch(event_id)):
+            raise ValueError("invalid connectivity event ID")
         now = float(ts_epoch) if ts_epoch is not None else time.time()
         tier_norm = "basic" if str(tier).lower() == "basic" else "advanced"
         ssid_norm = None if (ssid is None or ssid == "" or ssid == "-") else str(ssid)[:64]
         rssi_norm = self._parse_int_or_none(rssi_dbm)
         with self._conn_lock, self._conn_file_lock():
             st = self._read_conn_state()
+            text, events = self._read_conn_log_locked()
+            # Also recover the high-water mark from queues written by older versions
+            # that appended before persisting their state.
+            st["seq"] = max([st["seq"], st["acked_seq"]] + [int(e.get("seq", 0)) for e in events])
+            if event_id is not None:
+                existing = next((e for e in events if e.get("id") == event_id), None)
+                if existing is not None:
+                    return existing
             seq = st["seq"] + 1
             st["seq"] = seq
             ev = {
-                "id": "%s-%d-%d" % (self._node_id, self._boot_ts, seq),
+                "id": event_id or "%s-%d-%d" % (self._node_id, self._boot_ts, seq),
                 "seq": seq,
                 "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
                 "ts_epoch": round(now, 3),
@@ -2210,71 +2261,59 @@ class DaemonController:
                 "error": str(error)[:500] if error else None,
                 "meta": meta if isinstance(meta, dict) else {},
             }
-            try:
-                os.makedirs(self.state_dir, exist_ok=True)
-                with open(self.conn_events_file, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(ev, ensure_ascii=False) + "\n")
-                # Keep ring buffer bounded to CONN_LOG_MAX_EVENTS
-                with open(self.conn_events_file, "r", encoding="utf-8") as f:
-                    lines = f.readlines()
-                if len(lines) > CONN_LOG_MAX_EVENTS:
-                    atomic_write_text(self.conn_events_file, "".join(lines[-CONN_LOG_MAX_EVENTS:]))
-                self._write_conn_state(st)
-            except OSError as e:
-                LOG.warning("Could not write connectivity_events.jsonl: %s", e)
+            # Reserve sequence numbers first: a failed append can leave a gap, never
+            # reuse a sequence. Atomic replacement cannot leave a partial JSON line.
+            self._write_conn_state(st)
+            if text and not text.endswith("\n"):
+                text += "\n"
+            atomic_write_text(self.conn_events_file, text + json.dumps(ev, ensure_ascii=False) + "\n")
             return ev
 
-    def read_connectivity_events(self, since_seq=0):
-        with self._conn_lock:
-            if not os.path.isfile(self.conn_events_file):
-                return []
-            out = []
+    def _read_conn_log_locked(self):
+        """Read a consistent outbox snapshot. Caller holds both connectivity locks."""
+        try:
+            with open(self.conn_events_file, "r", encoding="utf-8") as f:
+                text = f.read()
+        except FileNotFoundError:
+            return "", []
+        out = []
+        for raw in text.splitlines():
             try:
-                with open(self.conn_events_file, "r", encoding="utf-8") as f:
-                    for raw in f:
-                        line = raw.strip()
-                        if not line:
-                            continue
-                        try:
-                            ev = json.loads(line)
-                        except ValueError:
-                            continue
-                        if isinstance(ev, dict) and int(ev.get("seq", 0)) > int(since_seq):
-                            out.append(ev)
-            except OSError:
-                return []
-            return out
+                ev = json.loads(raw)
+                if isinstance(ev, dict) and int(ev.get("seq", 0)) > 0:
+                    out.append(ev)
+            except (ValueError, TypeError):
+                continue
+        return text, out
 
-    def _prune_acked_conn_events(self, acked):
-        """Drop acknowledged events (seq <= acked) from connectivity_events.jsonl so it only keeps
-        unsent events. Caller holds self._conn_lock; the cross-process file lock is taken here."""
-        with self._conn_file_lock():
-            if not os.path.isfile(self.conn_events_file):
-                return 0
-            keep = []
-            removed = 0
+    def read_connectivity_events(self, since_seq=0):
+        with self._conn_lock, self._conn_file_lock():
+            _, events = self._read_conn_log_locked()
+            return [e for e in events if int(e.get("seq", 0)) > int(since_seq)]
+
+    def _prune_acked_conn_events_locked(self, event_ids):
+        """Remove only IDs in a successfully delivered batch, never a sequence range."""
+        ids = set(event_ids)
+        text, _ = self._read_conn_log_locked()
+        keep = []
+        removed = 0
+        for raw in text.splitlines(keepends=True):
             try:
-                with open(self.conn_events_file, "r", encoding="utf-8") as f:
-                    for raw in f:
-                        line = raw.strip()
-                        if not line:
-                            continue
-                        try:
-                            ev = json.loads(line)
-                            seq = int(ev.get("seq", 0)) if isinstance(ev, dict) else 0
-                        except (ValueError, TypeError):
-                            keep.append(line + "\n")   # keep unparsable lines untouched
-                            continue
-                        if seq <= int(acked):
-                            removed += 1
-                            continue
-                        keep.append(line + "\n")
-                if removed:
-                    atomic_write_text(self.conn_events_file, "".join(keep))
-            except OSError as e:
-                LOG.debug("Could not prune acknowledged connectivity events: %s", e)
-                return 0
-            return removed
+                ev = json.loads(raw)
+                delivered = isinstance(ev, dict) and ev.get("id") in ids
+            except (ValueError, TypeError):
+                delivered = False
+            if delivered:
+                removed += 1
+            else:
+                keep.append(raw)
+        if removed:
+            atomic_write_text(self.conn_events_file, "".join(keep))
+        return removed
+
+    def _prune_acked_conn_events(self, event_ids):
+        with self._conn_lock, self._conn_file_lock():
+            return self._prune_acked_conn_events_locked(event_ids)
 
     def push_connectivity_events(self):
         """Sync unsent structured connectivity events to POST /api/v1/daemon/connectivity-logs."""
@@ -2282,10 +2321,10 @@ class DaemonController:
             return 0
         pushed = 0
         while True:
-            with self._conn_lock:
-                st = self._read_conn_state()
-                acked = st["acked_seq"]
-                pending = self.read_connectivity_events(since_seq=acked)
+            with self._conn_lock, self._conn_file_lock():
+                # The outbox, not acked_seq, is the source of pending work. A crash
+                # after ACK state persistence but before pruning must replay safely.
+                _, pending = self._read_conn_log_locked()
             if not pending:
                 break
             batch = pending[:CONN_PUSH_BATCH]
@@ -2297,13 +2336,14 @@ class DaemonController:
                     timeout=10,
                 )
                 if status == 200:
-                    new_acked = int(batch[-1]["seq"])
-                    with self._conn_lock:
+                    new_acked = max(int(e["seq"]) for e in batch)
+                    with self._conn_lock, self._conn_file_lock():
                         cur_st = self._read_conn_state()
                         if new_acked > cur_st["acked_seq"]:
                             cur_st["acked_seq"] = new_acked
+                            cur_st["seq"] = max(cur_st["seq"], new_acked)
                             self._write_conn_state(cur_st)
-                        self._prune_acked_conn_events(cur_st["acked_seq"])
+                        self._prune_acked_conn_events_locked(e["id"] for e in batch)
                     pushed += len(batch)
                     if len(batch) < CONN_PUSH_BATCH:
                         break
@@ -2962,6 +3002,7 @@ def main(argv=None):
             ctrl.record_sentry_result(args.record_sentry, args.sentry_result, args.sentry_reason)
         except Exception as e:
             LOG.warning("record-sentry failed: %s", e)
+            return 1
         return 0
 
     if args.record_rsync:
@@ -2976,6 +3017,7 @@ def main(argv=None):
             ctrl.record_rsync_result(args.record_rsync, args.rsync_rc, text, duration=args.rsync_duration)
         except Exception as e:
             LOG.warning("record-rsync failed: %s", e)
+            return 1
         return 0
 
     if args.flush_deletes:

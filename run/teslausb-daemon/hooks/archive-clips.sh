@@ -57,8 +57,37 @@ record_rsync() {
     return 0
   fi
   mkdir -p "$STATE_DIR_VAL" 2>/dev/null || true
-  printf '{"result":"%s","rc":%s,"ts_epoch":%s,"duration_sec":%s,"log":""}\n' \
-    "$res" "${rc//[!0-9-]/}" "$(date +%s)" "${dur//[!0-9]/}" >> "$STATE_DIR_VAL/rsync_events.jsonl" 2>/dev/null || true
+  local ts_now ev_id rc_clean dur_clean line spool_file lock_file
+  ts_now="$(date +%s)"
+  ev_id="rsync-${ts_now}-$$-${RANDOM:-0}"
+  rc_clean="${rc//[!0-9-]/}"
+  rc_clean="${rc_clean:-0}"
+  dur_clean="${dur//[!0-9]/}"
+  dur_clean="${dur_clean:-0}"
+  line="$(printf '{"event_id":"%s","result":"%s","rc":%s,"ts_epoch":%s,"duration_sec":%s,"log":""}' "$ev_id" "$res" "$rc_clean" "$ts_now" "$dur_clean")"
+  spool_file="$STATE_DIR_VAL/rsync_events.jsonl"
+  lock_file="$STATE_DIR_VAL/rsync_events.lock"
+  if command -v flock >/dev/null 2>&1; then
+    (
+      flock -x 9
+      printf '%s\n' "$line" >> "$spool_file"
+    ) 9>"$lock_file" 2>/dev/null || true
+  else
+    python3 -c '
+import fcntl, os, sys
+lock_p, spool_p, payload = sys.argv[1], sys.argv[2], sys.argv[3]
+fd = os.open(lock_p, os.O_RDWR | os.O_CREAT, 0o644)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    with open(spool_p, "a", encoding="utf-8") as f:
+        f.write(payload + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+finally:
+    fcntl.flock(fd, fcntl.LOCK_UN)
+    os.close(fd)
+' "$lock_file" "$spool_file" "$line" 2>/dev/null || printf '%s\n' "$line" >> "$spool_file" 2>/dev/null || true
+  fi
   return 0
 }
 
