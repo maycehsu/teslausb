@@ -15,6 +15,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 
 import wifi_aps as WA
 
@@ -34,6 +35,7 @@ VALID_COMMAND_TYPES = (
 VALID_CATEGORIES = ("SentryClips", "SavedClips", "RecentClips")
 EVENT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
 DAEMON_ONLINE_TTL = 45.0
+PRESENCE_GAPS_KEY = "daemon_presence_gaps"
 DEFAULT_SENTRY_SETTINGS = dict(sentry_on_transfer=True, sentry_min_battery_pct=20, updated_at=None, updated_by="system")
 CONN_EVENTS_MAX = 2000  # legacy name; retention is now split (see below)
 # ssid_scan rows are high-frequency (driving scans) and must never evict real connection events.
@@ -108,6 +110,37 @@ class ControlStore:
                 self._conn.close()
             except Exception:
                 pass
+
+    @contextmanager
+    def connection_session_transaction(self):
+        """Serialize a session snapshot and publish all derived state in one transaction.
+
+        The same reentrant lock protects ingest and presence updates, so a rebuild cannot
+        label old results with a newer input revision. Session writers defer their commit
+        until this scope succeeds; a failed rebuild leaves both rows and signatures intact.
+        """
+        with self._lock:
+            if getattr(self, "_session_sync_depth", 0):
+                yield
+                return
+            self._conn.execute("SAVEPOINT connection_session_sync")
+            self._session_sync_depth = 1
+            try:
+                yield
+            except BaseException:
+                self._conn.execute("ROLLBACK TO SAVEPOINT connection_session_sync")
+                self._conn.execute("RELEASE SAVEPOINT connection_session_sync")
+                raise
+            else:
+                self._conn.execute("RELEASE SAVEPOINT connection_session_sync")
+                if self._conn.in_transaction:
+                    self._conn.commit()
+            finally:
+                self._session_sync_depth = 0
+
+    def _commit_session_update(self):
+        if not getattr(self, "_session_sync_depth", 0):
+            self._conn.commit()
 
     def _init_db(self):
         with self._lock:
@@ -380,22 +413,22 @@ class ControlStore:
         except (TypeError, ValueError):
             gap = False
         if gap:
-            gaps = self._kv_get("daemon_presence_gaps") or []
+            gaps = self._kv_get(PRESENCE_GAPS_KEY) or []
             rec = {"offline_ts": float(prev_seen), "online_ts": now,
                    "prev_boot_id": prev_boot, "boot_id": boot}
             if isinstance(data.get("boot_power_loss"), bool):
                 rec["power_loss"] = data.get("boot_power_loss")
             gaps.append(rec)
-            self._kv_set("daemon_presence_gaps", gaps[-self.PRESENCE_KEEP:])
+            self._kv_set(PRESENCE_GAPS_KEY, gaps[-self.PRESENCE_KEEP:])
         if boot and not gap:
-            gaps = self._kv_get("daemon_presence_gaps") or []
+            gaps = self._kv_get(PRESENCE_GAPS_KEY) or []
             if gaps and not gaps[-1].get("boot_id") and gaps[-1].get("online_ts") and now - float(gaps[-1]["online_ts"]) <= 300:
                 gaps[-1]["boot_id"] = boot
                 if not gaps[-1].get("prev_boot_id") and prev_boot:
                     gaps[-1]["prev_boot_id"] = prev_boot
                 if isinstance(data.get("boot_power_loss"), bool):
                     gaps[-1]["power_loss"] = data.get("boot_power_loss")
-                self._kv_set("daemon_presence_gaps", gaps)
+                self._kv_set(PRESENCE_GAPS_KEY, gaps)
         if boot:
             cur["boot_id"] = boot
         if isinstance(data.get("boot_power_loss"), bool):
@@ -405,7 +438,7 @@ class ControlStore:
         """Offline gaps observed by the Server, plus the current open gap when the daemon is offline now."""
         now = time.time()
         with self._lock:
-            gaps = list(self._kv_get("daemon_presence_gaps") or [])
+            gaps = list(self._kv_get(PRESENCE_GAPS_KEY) or [])
             cur = self._kv_get("daemon_presence") or {}
         last_seen = cur.get("last_seen")
         connected = (self._active_polls > 0) or (last_seen is not None and (now - float(last_seen)) <= DAEMON_ONLINE_TTL)
@@ -1349,7 +1382,7 @@ class ControlStore:
     def set_session_sources(self, src):
         with self._lock:
             self._kv_set("connection_session_sources", src)
-            self._conn.commit()
+            self._commit_session_update()
 
     def get_session_sync_sig(self):
         with self._lock:
@@ -1358,16 +1391,44 @@ class ControlStore:
     def set_session_sync_sig(self, sig):
         with self._lock:
             self._kv_set("connection_session_sig", sig)
-            self._conn.commit()
+            self._commit_session_update()
 
     def get_session_fast_sig(self):
         with self._lock:
             return self._kv_get("connection_session_fast_sig")
 
+    def delete_connection_sessions(self, session_ids):
+        """Remove superseded derived rows inside the session publication transaction."""
+        with self._lock:
+            self._conn.executemany("DELETE FROM connection_sessions WHERE session_id=?",
+                                   [(sid,) for sid in session_ids])
+            self._commit_session_update()
+
     def set_session_fast_sig(self, sig):
         with self._lock:
             self._kv_set("connection_session_fast_sig", sig)
-            self._conn.commit()
+            self._commit_session_update()
+
+    def get_session_aliases(self):
+        with self._lock:
+            al = self._kv_get("connection_session_aliases") or {}
+            return dict(al) if isinstance(al, dict) else {}
+
+    def set_session_aliases(self, aliases):
+        with self._lock:
+            self._kv_set("connection_session_aliases", dict(aliases or {}))
+            self._commit_session_update()
+
+    def bump_session_sync_rev(self):
+        with self._lock:
+            cur = self._kv_get("connection_sync_rev")
+            try:
+                nxt = int(cur or 0) + 1
+            except (ValueError, TypeError):
+                nxt = 1
+            self._kv_set("connection_sync_rev", nxt)
+            self._commit_session_update()
+            return nxt
 
     def get_session_inputs_meta(self):
         """Cheap O(1) metadata for dirty-checking connection_sessions without reading multi-MB archives."""
@@ -1376,13 +1437,18 @@ class ControlStore:
                 "SELECT COUNT(*), COALESCE(MAX(id), 0), COALESCE(MAX(ts_epoch), 0) FROM connectivity_events"
             ).fetchone()
             sess_cnt = self._conn.execute("SELECT COUNT(*) FROM connection_sessions").fetchone()[0]
-            gaps_row = self._conn.execute("SELECT value FROM kv WHERE key='presence_gaps'").fetchone()
+            gaps_row = self._conn.execute("SELECT value FROM kv WHERE key=?", (PRESENCE_GAPS_KEY,)).fetchone()
             arch_rev_row = self._conn.execute("SELECT value FROM kv WHERE key='connection_archive_rev'").fetchone()
+            sync_rev_row = self._conn.execute("SELECT value FROM kv WHERE key='connection_sync_rev'").fetchone()
         gaps_raw = gaps_row[0] if gaps_row else ""
         try:
             arch_rev = int(json.loads(arch_rev_row[0])) if arch_rev_row else 0
         except (ValueError, TypeError):
             arch_rev = 0
+        try:
+            sync_rev = int(json.loads(sync_rev_row[0])) if sync_rev_row else 0
+        except (ValueError, TypeError):
+            sync_rev = 0
         return {
             "ev_count": int(row[0] or 0),
             "ev_max_id": int(row[1] or 0),
@@ -1390,6 +1456,7 @@ class ControlStore:
             "sess_count": int(sess_cnt or 0),
             "gaps_sig": hashlib.sha1(gaps_raw.encode("utf-8")).hexdigest()[:12],
             "archive_rev": arch_rev,
+            "sync_rev": sync_rev,
         }
 
     def count_connection_sessions(self):
@@ -1461,7 +1528,7 @@ class ControlStore:
                         (sjson, pr["session_id"]),
                     )
                     backfilled[pr["session_id"]] = sdict
-                self._conn.commit()
+                self._commit_session_update()
         out = []
         for r in rows:
             sid = r["session_id"]
@@ -1485,6 +1552,23 @@ class ControlStore:
                 "SELECT session_id, payload_json, updated_at FROM connection_sessions WHERE session_id=?",
                 (sid,),
             ).fetchone()
+            if r is None:
+                aliases = self._kv_get("connection_session_aliases") or {}
+                if isinstance(aliases, dict):
+                    seen = set([sid])
+                    cur_id = sid
+                    for _ in range(8):
+                        nxt_id = aliases.get(cur_id)
+                        if not nxt_id or nxt_id in seen:
+                            break
+                        seen.add(nxt_id)
+                        cur_id = str(nxt_id)
+                        r = self._conn.execute(
+                            "SELECT session_id, payload_json, updated_at FROM connection_sessions WHERE session_id=?",
+                            (cur_id,),
+                        ).fetchone()
+                        if r is not None:
+                            break
         if r is None:
             return None
         try:
@@ -1526,4 +1610,4 @@ class ControlStore:
                         json.dumps(sdict, ensure_ascii=False, default=str),
                     ),
                 )
-            self._conn.commit()
+            self._commit_session_update()

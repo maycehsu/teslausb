@@ -123,7 +123,7 @@ def _server_marks(nas_sessions):
 
 def build_sessions(events, nas_sessions=None, marks=None, daemon_connected=None, now=None,
                    gap=GAP_SEC, limit=50, daemon_status=None, server_marks=None,
-                   presence_gaps=None, plans=None):
+                   presence_gaps=None, plans=None, with_sources=False):
     """Return list of session dicts, newest first.
 
     events: connectivity event dicts (any order) with ts_epoch, step, tier, ...
@@ -233,6 +233,11 @@ def build_sessions(events, nas_sessions=None, marks=None, daemon_connected=None,
     _add_stage_spans(sessions, out, now)
     for sx, res in zip(sessions, out):
         _apply_pending_report(sx, res)
+        if with_sources:
+            # Persist actual group membership, including backfilled events moved across
+            # a boundary. Timestamp windows cannot represent those moves accurately.
+            res["_source"] = {"events": sx["events"], "nas": sx["nas"],
+                              "plans": [p for _, p in sx.get("reported_plans") or []]}
     out.reverse()
     return out[:limit] if limit else out
 
@@ -364,11 +369,11 @@ def _summarize(s, idx, n, nxt, daemon_connected, now, gap, daemon_status=None):
     if ongoing:
         rk = "ongoing"
     else:
-        dk = DISC_MAP.get((last_explicit or {}).get("step") or "") if last_explicit else None
+        dk = DISC_MAP.get((last_explicit or {}).get("step") or "") if last_explicit and not end_recovered else None
         # a disconnect followed by recovery within the session is not the end cause
         if dk and last_disc_ev is not None and last_explicit is not last_disc_ev and _f(last_explicit.get("ts_epoch")) < _f(last_disc_ev.get("ts_epoch"), 0):
             dk = None
-        if dk is None and last_disc and last_disc_ev is not None and _f(last_disc_ev.get("ts_epoch"), 0) >= end - 1:
+        if dk is None and not end_recovered and last_disc and last_disc_ev is not None and _f(last_disc_ev.get("ts_epoch"), 0) >= end - 1:
             dk = last_disc
         if dk is None and last_disc and last_explicit is None:
             # legacy: last event of the session is an error
@@ -405,12 +410,9 @@ def _summarize(s, idx, n, nxt, daemon_connected, now, gap, daemon_status=None):
     if files > 0:
         tsum = "已傳 %d 檔 · %s" % (files, _mb(nbytes))
         tstate = "files"
-    elif reached_nas and (s["nas"] or rk in ("no_files", "sync_done") or ongoing):
-        tsum = "無檔案待傳" if not transfer_running else "傳輸中"
-        tstate = "none"
     elif reached_nas:
-        tsum = "無檔案待傳"
-        tstate = "none"
+        tsum = "傳輸中" if transfer_running else "未傳輸"
+        tstate = "not_started"
     else:
         tsum = "未開始"
         tstate = "not_started"
@@ -488,9 +490,10 @@ def _summarize(s, idx, n, nxt, daemon_connected, now, gap, daemon_status=None):
     ro = [e for e in evs if e.get("step") == "rsync_ok"]
     if res.get("failed_stage") == "rsync":
         rst = "fail"
-    elif res.get("ongoing") and "running" in nas_statuses:
+    elif res.get("ongoing") and res["transfer"].get("last_attempt_start_ts") is not None \
+            and not res["transfer"].get("completion_confirmed"):
         rst = "running"
-    elif ro or files > 0:
+    elif res["transfer"].get("completion_confirmed") or _planned_transfer_complete(res):
         rst = "ok"
     else:
         rst = "none"
@@ -539,6 +542,56 @@ def _rsync_fail_info(e):
     return kind, text[:300]
 
 
+def _transfer_evidence(s, res):
+    """Separate transfer progress from a terminal result, ordered by attempt start.
+
+    File counters (including a full plan) are progress, not proof that rsync exited
+    successfully. A Pi result or push-finish can arrive before the Server closes
+    its aggregate log, so these explicit results outrank that delayed close.
+    """
+    events = s.get("events") or []
+    starts = [_ev_t(e) for e in events if e.get("step") == "rsync_start"]
+    oks = [_ev_t(e) for e in events if e.get("step") == "rsync_ok"]
+    fails = [_ev_t(e) for e in events if e.get("step") == "rsync_fail"]
+    for t, label in s.get("smarks") or []:
+        if label == "push-start":
+            starts.append(t)
+        elif label == "push-finish":
+            oks.append(t)
+    nas_oks, nas_bad = [], []
+    for ns in s.get("nas") or []:
+        conns = ns.get("conns")
+        status = ns.get("status") or ""
+        if (conns and status == "ok" and int(ns.get("files") or 0) == 0
+                and not any(c.get("kind") in ("rsync", "push-start", "push-finish") for c in conns)):
+            continue  # a successful probe / manifest upload is not a data transfer
+        starts.append(_f(ns.get("start"), 0))
+        if status == "ok":
+            nas_oks.append(_nas_activity_end(ns))
+        elif status not in ("", "running"):
+            nas_bad.append(_nas_activity_end(ns))
+    last_start = max(starts) if starts else None
+    last_fail = max(fails) if fails else None
+    explicit_ok = max(oks) if oks else None
+    nas_ok = max(nas_oks) if nas_oks else None
+    def after_attempt(t):
+        return t is not None and (last_start is None or t >= last_start) and (last_fail is None or t > last_fail)
+    completed = after_attempt(explicit_ok)
+    completion_ts = explicit_ok if completed else None
+    if not completed and after_attempt(nas_ok) and (not nas_bad or nas_ok > max(nas_bad)):
+        completed, completion_ts = True, nas_ok
+    failed = not completed and (
+        (last_fail is not None and (last_start is None or last_fail >= last_start))
+        or bool(nas_bad))
+    evidence = {"started": bool(starts or oks or fails), "completed": completed,
+                "completion_ts": completion_ts, "last_start": last_start,
+                "last_fail": last_fail, "failed": failed}
+    tr = res.setdefault("transfer", {})
+    tr.update({"completion_confirmed": completed, "completion_ts": completion_ts,
+               "last_attempt_start_ts": last_start})
+    return evidence
+
+
 def _planned_transfer_complete(res):
     """True when the Pi's upload plan finished: every planned file was transferred."""
     tr = res.get("transfer") or {}
@@ -559,7 +612,7 @@ def _rsync_recovered_after_fail(s, res):
     tf = _f(fails[-1].get("ts_epoch"), 0)
     if any(e.get("step") == "rsync_ok" and _f(e.get("ts_epoch"), 0) > tf for e in evs):
         return True
-    return _planned_transfer_complete(res)
+    return bool((res.get("transfer") or {}).get("completion_confirmed")) or _planned_transfer_complete(res)
 
 
 def _apply_rsync_and_pending(s, res, is_last, daemon_connected):
@@ -575,9 +628,9 @@ def _apply_rsync_and_pending(s, res, is_last, daemon_connected):
     if fails:
         last_fail = fails[-1]
         tf = _f(last_fail.get("ts_epoch"), 0)
-        recovered = any(e.get("step") == "rsync_ok" and _f(e.get("ts_epoch"), 0) > tf for e in evs) \
-            or _planned_transfer_complete(res)
-        if not recovered:
+        recovered = bool(res["transfer"].get("completion_confirmed")) or _planned_transfer_complete(res)
+        retrying = res.get("ongoing") and _f(res["transfer"].get("last_attempt_start_ts"), 0) > tf
+        if not recovered and not retrying:
             kind, text = _rsync_fail_info(last_fail)
             title = "rsync 連線失敗" if (kind == "connect" and files == 0) else "rsync 傳輸失敗"
             res.update({"outcome": "failed", "status_title": title, "status_kind": "bad",
@@ -586,7 +639,7 @@ def _apply_rsync_and_pending(s, res, is_last, daemon_connected):
             return
         # Retry (or the rest of the plan) finished the transfer: the earlier rsync_fail stays in the
         # timeline, but it did not prevent the transfer, so the session is not a failure.
-        if not res.get("ongoing") and res.get("outcome") in ("failed", "pending", "ended"):
+        if recovered and not res.get("ongoing") and res.get("outcome") in ("failed", "pending", "ended"):
             res.update({"outcome": "success",
                         "status_title": "傳輸完成" if files > 0 else "無檔案待傳",
                         "status_kind": "ok", "failed_stage": None, "failed_stage_label": None,
@@ -671,8 +724,9 @@ def _classify_outcome(s, res, daemon_status):
     ongoing = res["ongoing"]
     tr = res["transfer"]
     statuses = tr.get("statuses") or []
-    transfer_bad = any(st in ("interrupted", "lost-end", "stalled") or str(st).startswith("error(") for st in statuses)
-    transfer_ok = bool(s["nas"]) and not transfer_bad and all(st in ("ok", "running") for st in statuses)
+    evidence = _transfer_evidence(s, res)
+    transfer_bad = evidence["failed"] or (not ongoing and "running" in statuses and not evidence["completed"])
+    transfer_ok = evidence["completed"] and not transfer_bad
     reached_nas = res["nas"]["status"] == "ok"
 
     # last unrecovered failure per stage (recovered by a later connected event of that stage or a later stage)
@@ -721,9 +775,7 @@ def _classify_outcome(s, res, daemon_status):
         reason = {"wifi": "Wi-Fi 未能連上或中途斷線", "tailscale": "Tailscale 未能建立連線",
                   "nas": "無法連上 Server", "transfer": "傳輸中斷"}[failed_stage]
 
-    succeeded = (transfer_ok or (reached_nas and not transfer_bad)) and not failed_stage
-    if ongoing and not failed_stage:
-        succeeded = True
+    succeeded = transfer_ok and not failed_stage
 
     # stages: a clean success means every stage worked, even if its milestone was not logged in this window
     if succeeded:
@@ -750,14 +802,36 @@ def _classify_outcome(s, res, daemon_status):
         outcome, title, kind = "live", ("傳輸中" if transferring else "連線中"), "ok"
     elif succeeded:
         outcome = "success"
-        title = "傳輸完成" if int(tr.get("files") or 0) > 0 else "無檔案待傳"
+        if int(tr.get("files") or 0) > 0:
+            title = "傳輸完成"
+        else:
+            title = "無檔案待傳"
+            tr["summary"] = "無檔案待傳"
+            tr["state"] = "none"
         kind = "ok"
+    elif evidence["started"]:
+        outcome, title, kind = "pending", PENDING_TITLE, "warn"
+    elif reached_nas and s.get("marks"):
+        outcome, title, kind = "success", "無檔案待傳", "ok"
+        tr["summary"] = "無檔案待傳"
+        tr["state"] = "none"
     else:
         outcome, title, kind = "ended", "已結束", "off"
+    if not ongoing and res.get("end_reason_code") in ("sync_done", "no_files"):
+        if transfer_ok:
+            rk = "sync_done" if int(tr.get("files") or 0) > 0 else "no_files"
+        elif evidence["started"]:
+            rk = "interrupted"
+        elif reached_nas and s.get("marks"):
+            rk = "no_files"
+        else:
+            rk = "unknown"
+        res["end_reason"], res["end_reason_kind"], res["end_reason_code"] = REASON[rk]
     return {"outcome": outcome, "status_title": title, "status_kind": kind,
             "failed_stage": failed_stage,
             "failed_stage_label": STAGE_ZH.get(failed_stage) if failed_stage else None,
-            "failure_reason": reason if failed_stage else None}
+            "failure_reason": reason if failed_stage else None,
+            "pending_reason": outcome == "pending"}
 
 
 def _tailscale_path(s, res, is_last, daemon_status):
@@ -1447,23 +1521,76 @@ def _plan_pending_events(p):
     return len(events)
 
 
+def _plan_ts(p):
+    created = _f(p.get("created"))
+    received = _f(p.get("received"))
+    if created is not None and created > 0:
+        if received is None or abs(created - received) <= 3600:
+            return created
+    return received if received is not None else created
+
+
+def _session_reached_server_for_plan(s):
+    if s.get("nas") or s.get("marks"):
+        return True
+    for e in s.get("events") or []:
+        if (e.get("step") or "") in ("nas_connected", "rsync_start", "rsync_ok", "rsync_fail"):
+            return True
+    return False
+
+
 def _attach_reported_plans(sessions, plans, now, gap):
-    if not plans:
+    for s in sessions:
+        s["reported_plans"] = []
+    if not plans or not sessions:
         return
+    seen_keys = set()
     ps = []
     for p in plans:
-        t = _f(p.get("received"), _f(p.get("created")))
-        if t is not None:
-            ps.append((t, p))
+        t = _plan_ts(p)
+        if t is None:
+            continue
+        dedup_k = (p.get("id"), p.get("created"), p.get("received"))
+        if dedup_k in seen_keys:
+            continue
+        seen_keys.add(dedup_k)
+        ps.append((t, p))
     ps.sort(key=lambda x: x[0])
     n = len(sessions)
+    # Build strictly non-overlapping windows so each plan belongs to at most one session.
+    windows = []
     for i, s in enumerate(sessions):
-        lo = s["start"] - 30
-        if i + 1 < n:
-            hi = sessions[i + 1]["start"] - 1
+        if i == 0:
+            lo = s["start"] - 30.0
         else:
-            hi = max(now, s["last"]) + 5
-        s["reported_plans"] = [(t, p) for t, p in ps if lo <= t <= hi]
+            prev_last = sessions[i - 1]["last"]
+            lo = min(s["start"], max(prev_last + 1.0, s["start"] - 30.0))
+        windows.append([lo, None])
+    for i in range(n):
+        if i + 1 < n:
+            windows[i][1] = windows[i + 1][0]
+        else:
+            windows[i][1] = max(now, sessions[i]["last"]) + 5.0
+    id_map = {}
+    for i, s in enumerate(sessions):
+        sid = s.get("session_id") or ("s%d" % int(s["start"]))
+        id_map[sid] = i
+    for t, p in ps:
+        target = None
+        explicit_sid = p.get("session_id")
+        if explicit_sid and explicit_sid in id_map:
+            target = id_map[explicit_sid]
+        else:
+            for i, (lo, hi) in enumerate(windows):
+                in_win = (lo <= t < hi) if (i + 1 < n) else (lo <= t <= hi)
+                if not in_win:
+                    continue
+                if t < sessions[i]["start"] and not _session_reached_server_for_plan(sessions[i]):
+                    continue
+                target = i
+                break
+        if target is not None:
+            sessions[target]["reported_plans"].append((t, p))
 
 
 PENDING_UNREPORTED_TITLE = "未回報待傳清單"
@@ -1505,7 +1632,7 @@ def _apply_pending_report(s, res):
     if cnt != 0 or int(tr.get("files") or 0) > 0:
         return
     # explicit 0 pending files
-    if res.get("failed_stage") == "rsync":
+    if res.get("failed_stage") in ("rsync", "tailscale", "nas", "transfer"):
         return
     if res.get("outcome") == "failed":
         res.update({"outcome": "success", "status_title": "無檔案待傳", "status_kind": "ok",
@@ -1578,10 +1705,25 @@ def _jsonable(x):
     return json.loads(json.dumps(x, ensure_ascii=False, default=str))
 
 
-def _merge_sources(ctrl, data, gaps):
+SESSION_SCHEMA_VERSION = 2
+
+
+def _source_members(source):
+    """Stable input identities, not the time span or totals of a derived session."""
+    source = source or {}
+    return ({("event", _ev_key(e)) for e in source.get("events") or []}
+            | {("nas", _nas_key(s)) for s in source.get("nas") or []})
+
+
+def _merge_sources(ctrl, data, gaps, stored=None):
     """Union archived inputs with current inputs; current version wins for the same key (e.g. running transfer)."""
     src = ctrl.get_session_sources() or {}
     events = {}
+    # Each persisted row is also an archive. Recover its inputs before rebuilding,
+    # even when the raw retention window or global archive has been cleared.
+    for row in stored or []:
+        for e in (row.get("source") or {}).get("events") or []:
+            events[_ev_key(e)] = e
     for e in src.get("events") or []:
         events[_ev_key(e)] = e
     for e in ctrl.get_connection_event_archive() or []:
@@ -1589,12 +1731,18 @@ def _merge_sources(ctrl, data, gaps):
     for e in ctrl.list_all_connectivity_events() or []:
         events[_ev_key(e)] = e
     nas = {}
+    for row in stored or []:
+        for ns in (row.get("source") or {}).get("nas") or []:
+            nas[_nas_key(ns)] = ns
     for ns in src.get("nas") or []:
         nas[_nas_key(ns)] = ns
     for ns in (data or {}).get("sessions") or []:
         if _f(ns.get("start")) is not None:
             nas[_nas_key(ns)] = _jsonable(ns)
     plans = {}
+    for row in stored or []:
+        for p in (row.get("source") or {}).get("plans") or []:
+            plans[_plan_key(p)] = p
     for p in src.get("plans") or []:
         plans[_plan_key(p)] = p
     cur_plans = _plans_from_data(data)
@@ -1614,7 +1762,7 @@ def _merge_sources(ctrl, data, gaps):
                plans=sorted(plans.values(), key=lambda p: _f(p.get("received"), _f(p.get("created"), 0))),
                gaps=sorted(gp.values(), key=lambda g: _f(g.get("offline_ts"), 0)),
                marks=marks,
-               plans_known=bool(src.get("plans_known")) or cur_plans is not None)
+               plans_known=bool(src.get("plans_known")) or cur_plans is not None or bool(plans))
     return out
 
 
@@ -1622,9 +1770,12 @@ def _sources_sig(src, dc, ds):
     import hashlib, json
     ds = ds or {}
     live = {k: ds.get(k) for k in ("current_ssid", "signal_dbm", "tailscale_online", "upload_state",
-                                   "tailscale_path", "tailscale_path_derp")} if dc else None
-    blob = json.dumps([src.get("events"), src.get("nas"), src.get("plans"), src.get("gaps"), src.get("marks"),
-                       src.get("plans_known"), dc, live], sort_keys=True, default=str)
+                                   "tailscale_path", "tailscale_path_derp")} if dc else {
+        "last_seen": ds.get("last_seen"), "boot_id": ds.get("boot_id")
+    }
+    blob = json.dumps([SESSION_SCHEMA_VERSION, src.get("events"), src.get("nas"), src.get("plans"),
+                       src.get("gaps"), src.get("marks"), src.get("plans_known"), dc, live],
+                      sort_keys=True, default=str)
     return hashlib.sha1(blob.encode("utf-8")).hexdigest()
 
 
@@ -1744,11 +1895,20 @@ def _close_stale_payload(p, end_ts, now):
     p["wifi_ongoing"] = False
     p["wifi_end_ts"] = w_end
     p["wifi_duration_sec"] = max(0, int(round(w_end - w0)))
+    tr = dict(p.get("transfer") or {})
+    p["transfer"] = tr
+    statuses = tr.get("statuses") or []
+    was_running = bool(
+        p.get("transfer_ongoing")
+        or p.get("transfer_span_state") == "running"
+        or ("running" in statuses)
+    )
+    completion_confirmed = bool(tr.get("completion_confirmed"))
     if p.get("transfer_ongoing") and p.get("transfer_start_ts") is not None and p.get("transfer_end_ts") is None:
         p["transfer_end_ts"] = end_ts
         p["transfer_duration_sec"] = max(0, int(round(end_ts - _f(p.get("transfer_start_ts"), end_ts))))
-        if p.get("transfer_span_state") == "running":
-            p["transfer_span_state"] = "done"
+    if p.get("transfer_span_state") == "running":
+        p["transfer_span_state"] = "done" if completion_confirmed else "failed"
     p["transfer_ongoing"] = False
     if p.get("disconnect_reason_code") == "online" or p.get("disconnect_reason") == "仍在線":
         p["disconnect_reason_code"] = "ended"
@@ -1760,17 +1920,30 @@ def _close_stale_payload(p, end_ts, now):
         p["end_reason"] = "已結束"
         p["end_reason_code"] = "ended"
         p["end_reason_kind"] = "off"
-    tr = p.get("transfer") or {}
     files = int(tr.get("files") or 0)
     if p.get("outcome") == "live" or p.get("status_title") in ("傳輸中", "連線中"):
         if p.get("failed_stage"):
             pass
-        elif files > 0:
-            p.update({"outcome": "success", "status_title": "傳輸完成", "status_kind": "ok"})
-        elif tr.get("summary") == "無檔案待傳" or (p.get("nas") or {}).get("status") == "ok":
+        elif was_running and not completion_confirmed:
+            p.update({
+                "outcome": "failed",
+                "status_title": "傳輸中斷",
+                "status_kind": "bad",
+                "failed_stage": "transfer",
+                "failed_stage_label": STAGE_ZH["transfer"],
+                "failure_reason": p.get("failure_reason") or "傳輸中斷（連線中斷時仍在傳輸）",
+            })
+            p["end_reason"], p["end_reason_kind"], p["end_reason_code"] = REASON["interrupted"]
+        elif completion_confirmed or (files > 0 and statuses and all(st == "ok" for st in statuses)):
+            p.update({"outcome": "success",
+                      "status_title": "傳輸完成" if files > 0 else "無檔案待傳",
+                      "status_kind": "ok"})
+        elif p.get("pending_reported") and int(p.get("pending_reported_files") or 0) == 0 and files == 0:
             p.update({"outcome": "success", "status_title": "無檔案待傳", "status_kind": "ok"})
         else:
             p.update({"outcome": "ended", "status_title": "已結束", "status_kind": "off"})
+            if files == 0 and tr.get("summary") == "無檔案待傳" and not p.get("pending_reported"):
+                tr["summary"] = "未傳輸"
     spans = p.get("stage_spans")
     if isinstance(spans, dict):
         spans = dict((k, dict(v) if isinstance(v, dict) else v) for k, v in spans.items())
@@ -1909,26 +2082,40 @@ def _fast_inputs_sig(meta, data, dc, ds):
     import hashlib, json
     ds = ds or {}
     live = {k: ds.get(k) for k in ("current_ssid", "signal_dbm", "tailscale_online", "upload_state",
-                                   "tailscale_path", "tailscale_path_derp")} if dc else None
+                                   "tailscale_path", "tailscale_path_derp")} if dc else {
+        "last_seen": ds.get("last_seen"), "boot_id": ds.get("boot_id")
+    }
     nas_digest = [
-        (ns.get("start"), ns.get("end"), ns.get("bytes"), ns.get("files"), ns.get("status"))
-        for ns in ((data or {}).get("sessions") or [])
+        ns for ns in ((data or {}).get("sessions") or [])
         if _f(ns.get("start")) is not None
     ]
     cur_plans = _plans_from_data(data)
-    if cur_plans is None:
-        plans_digest = None
-    else:
-        plans_digest = [
-            (p.get("received"), p.get("created"), len(p.get("files") or []))
-            for p in cur_plans
-        ]
     marks_digest = sorted(
         (k, v) for k, v in ((data or {}).get("marks") or {}).items() if v is not None
     )
-    blob = json.dumps([meta, nas_digest, plans_digest, marks_digest, dc, live], sort_keys=True, default=str)
+    blob = json.dumps([SESSION_SCHEMA_VERSION, meta, nas_digest, cur_plans, marks_digest, dc, live],
+                      sort_keys=True, default=str)
     return hashlib.sha1(blob.encode("utf-8")).hexdigest()
 
+
+def _source_keys(src_obj):
+    keys = set()
+    if not isinstance(src_obj, dict):
+        return keys
+    for e in src_obj.get("events") or []:
+        keys.add(_ev_key(e))
+    for ns in src_obj.get("nas") or []:
+        keys.add(_nas_key(ns))
+    return keys
+
+
+def _meta_inputs_equal(a, b):
+    if a is None or b is None:
+        return True
+    for k in ("ev_count", "ev_max_id", "ev_max_ts", "gaps_sig", "archive_rev", "sync_rev"):
+        if a.get(k) != b.get(k):
+            return False
+    return True
 
 
 def _reconcile_stored_sessions(ctrl, daemon_connected, now):
@@ -1960,109 +2147,249 @@ def _reconcile_stored_sessions(ctrl, daemon_connected, now):
         _persist_closed_sessions(ctrl, fixed, changed)
 
 
+def _plan_session_reconciliation(fresh, fresh_sources, stored, src, dc, now):
+    """Reconcile freshly rebuilt sessions against stored rows (1:1, merge M->1, split 1->N, M->N).
+
+    Returns (records_to_upsert, delete_ids, alias_updates).
+    """
+    n_f = len(fresh)
+    n_s = len(stored)
+    f_keys = [_source_keys(fresh_sources[fi]) for fi in range(n_f)]
+    s_keys = [_source_keys(stored[si].get("source")) for si in range(n_s)]
+
+    f_adj = [set() for _ in range(n_f)]
+    s_adj = [set() for _ in range(n_s)]
+    edge_score = {}
+    for fi in range(n_f):
+        for si in range(n_s):
+            shared = len(f_keys[fi] & s_keys[si]) if (f_keys[fi] and s_keys[si]) else 0
+            ov = _overlap(fresh[fi], stored[si]["payload"])
+            if shared > 0 or ov > 0:
+                f_adj[fi].add(si)
+                s_adj[si].add(fi)
+                edge_score[(fi, si)] = (shared, ov)
+
+    seen_f, seen_s = set(), set()
+    components = []
+    for fi in range(n_f):
+        if fi in seen_f:
+            continue
+        fc, sc = set(), set()
+        qf, qs = [fi], []
+        seen_f.add(fi)
+        while qf or qs:
+            while qf:
+                u = qf.pop()
+                fc.add(u)
+                for v in f_adj[u]:
+                    if v not in seen_s:
+                        seen_s.add(v)
+                        qs.append(v)
+            while qs:
+                v = qs.pop()
+                sc.add(v)
+                for u in s_adj[v]:
+                    if u not in seen_f:
+                        seen_f.add(u)
+                        qf.append(u)
+        components.append((sorted(fc), sorted(sc)))
+
+    taken_ids = set(r["session_id"] for r in stored)
+    asc = sorted(range(n_f), key=lambda i: _f(fresh[i].get("start_ts"), 0))
+    fallback_srcs = dict(zip(asc, _assign_sources(src, [fresh[i] for i in asc])))
+
+    records = []
+    delete_ids = []
+    alias_updates = {}
+    surviving_by_sid = {}
+
+    for si, r in enumerate(stored):
+        if si not in seen_s:
+            p = dict(r["payload"])
+            p["session_id"] = r["session_id"]
+            surviving_by_sid[r["session_id"]] = (p, r.get("source") or {}, False)
+
+    def alloc_id(f_payload):
+        sid = "s%d" % int(_f(f_payload.get("start_ts"), 0))
+        base, k = sid, 1
+        while sid in taken_ids:
+            k += 1
+            sid = "%s-%d" % (base, k)
+        taken_ids.add(sid)
+        return sid
+
+    for fc, sc in components:
+        if len(fc) == 1 and len(sc) == 0:
+            fi = fc[0]
+            payload = dict(fresh[fi])
+            sid = alloc_id(payload)
+            payload["session_id"] = sid
+            fsrc = fresh_sources[fi] if fresh_sources[fi] is not None else (fallback_srcs.get(fi) or {})
+            surviving_by_sid[sid] = (payload, fsrc, True)
+        elif len(fc) == 1 and len(sc) == 1:
+            fi, si = fc[0], sc[0]
+            r = stored[si]
+            sid = r["session_id"]
+            payload = dict(_merge_payload(r["payload"], fresh[fi]))
+            payload["session_id"] = sid
+            fsrc = fresh_sources[fi] if fresh_sources[fi] is not None else (fallback_srcs.get(fi) or {})
+            surviving_by_sid[sid] = (payload, fsrc, True)
+        else:
+            # Regrouping (merge M->1, split 1->N, or M->N): never inherit combined totals via _merge_payload!
+            cand = []
+            for fi in fc:
+                for si in sc:
+                    sc_val = edge_score.get((fi, si), (0, 0.0))
+                    cand.append((sc_val[0], sc_val[1], -_f(stored[si]["payload"].get("start_ts"), 0), fi, si))
+            cand.sort(reverse=True)
+            f2s, used_s = {}, set()
+            for _, _, _, fi, si in cand:
+                if fi in f2s or si in used_s:
+                    continue
+                f2s[fi] = si
+                used_s.add(si)
+            fi_to_sid = {}
+            for fi in fc:
+                payload = dict(fresh[fi])
+                if fi in f2s:
+                    sid = stored[f2s[fi]]["session_id"]
+                else:
+                    sid = alloc_id(payload)
+                payload["session_id"] = sid
+                fi_to_sid[fi] = sid
+                fsrc = fresh_sources[fi] if fresh_sources[fi] is not None else (fallback_srcs.get(fi) or {})
+                surviving_by_sid[sid] = (payload, fsrc, True)
+            for si in sc:
+                if si in used_s:
+                    continue
+                old_sid = stored[si]["session_id"]
+                delete_ids.append(old_sid)
+                best_fi = max(fc, key=lambda fi: edge_score.get((fi, si), (0, 0.0)))
+                target_sid = fi_to_sid[best_fi]
+                if target_sid != old_sid:
+                    alias_updates[old_sid] = target_sid
+
+    all_sids = list(surviving_by_sid.keys())
+    all_payloads = [surviving_by_sid[sid][0] for sid in all_sids]
+    fixed_payloads, closed_changed = _enforce_closed_sessions(all_payloads, dc, now)
+    for sid, fp in zip(all_sids, fixed_payloads):
+        _, fsrc, dirty = surviving_by_sid[sid]
+        if dirty or sid in closed_changed:
+            fp = dict(fp)
+            fp["session_id"] = sid
+            records.append(dict(session_id=sid, payload=fp, source=fsrc))
+    return records, delete_ids, alias_updates
+
+
 def sync_connection_sessions(ctrl, data, now=None, force=False, summary_only=False, limit=None):
     """Update connection_sessions from new inputs and return persisted sessions (newest first)."""
     now = float(now if now is not None else time.time())
     data = data or {}
-    dc = ds = None
-    try:
-        ds = ctrl.get_daemon_status() or {}
-        dc = bool(ds.get("connected"))
-    except Exception:
-        dc, ds = None, None
-    meta = ctrl.get_session_inputs_meta() if hasattr(ctrl, "get_session_inputs_meta") else None
-    fast_sig = _fast_inputs_sig(meta, data, dc, ds) if meta is not None else None
-    if (
-        not force
-        and meta is not None
-        and meta.get("sess_count", 0) > 0
-        and hasattr(ctrl, "get_session_fast_sig")
-        and ctrl.get_session_fast_sig() == fast_sig
-    ):
-        _reconcile_stored_sessions(ctrl, dc, now)
-        if summary_only and hasattr(ctrl, "list_connection_session_summaries"):
-            rows = ctrl.list_connection_session_summaries(limit=limit)
-            return [_refresh_live(r["summary"], now) for r in rows]
-        rows = ctrl.list_connection_sessions(limit=limit)
-        return [_refresh_live(r["payload"], now) for r in rows]
-    gaps = None
-    try:
-        gaps = ctrl.get_presence_gaps()
-    except Exception:
+    has_tx = hasattr(ctrl, "connection_session_transaction")
+
+    for _attempt in range(4):
+        dc = ds = None
+        try:
+            ds = ctrl.get_daemon_status() or {}
+            dc = bool(ds.get("connected"))
+        except Exception:
+            dc, ds = None, None
+        meta_before = ctrl.get_session_inputs_meta() if hasattr(ctrl, "get_session_inputs_meta") else None
+        fast_sig = _fast_inputs_sig(meta_before, data, dc, ds) if meta_before is not None else None
+        if (
+            not force
+            and meta_before is not None
+            and meta_before.get("sess_count", 0) > 0
+            and hasattr(ctrl, "get_session_fast_sig")
+            and ctrl.get_session_fast_sig() == fast_sig
+        ):
+            _reconcile_stored_sessions(ctrl, dc, now)
+            if summary_only and hasattr(ctrl, "list_connection_session_summaries"):
+                rows = ctrl.list_connection_session_summaries(limit=limit)
+                return [_refresh_live(r["summary"], now) for r in rows]
+            rows = ctrl.list_connection_sessions(limit=limit)
+            return [_refresh_live(r["payload"], now) for r in rows]
+
         gaps = None
-    stored = ctrl.list_connection_sessions()
-    src = _merge_sources(ctrl, data, gaps)
-    sig = _sources_sig(src, dc, ds)
-    if not force and stored and ctrl.get_session_sync_sig() == sig:
-        if fast_sig is not None and hasattr(ctrl, "set_session_fast_sig"):
-            ctrl.set_session_fast_sig(fast_sig)
-        _reconcile_stored_sessions(ctrl, dc, now)
-        if summary_only and hasattr(ctrl, "list_connection_session_summaries"):
-            rows = ctrl.list_connection_session_summaries(limit=limit)
-            return [_refresh_live(r["summary"], now) for r in rows]
+        try:
+            gaps = ctrl.get_presence_gaps()
+        except Exception:
+            gaps = None
         stored = ctrl.list_connection_sessions()
-        out = [_refresh_live(r["payload"], now) for r in stored]
-        return out[:limit] if limit else out
+        src = _merge_sources(ctrl, data, gaps)
+        sig = _sources_sig(src, dc, ds)
+        if not force and stored and ctrl.get_session_sync_sig() == sig:
+            conflict = False
+            if has_tx:
+                with ctrl.connection_session_transaction():
+                    meta_now = ctrl.get_session_inputs_meta() if hasattr(ctrl, "get_session_inputs_meta") else None
+                    if not _meta_inputs_equal(meta_before, meta_now):
+                        conflict = True
+                    elif fast_sig is not None and hasattr(ctrl, "set_session_fast_sig"):
+                        ctrl.set_session_fast_sig(fast_sig)
+            else:
+                if fast_sig is not None and hasattr(ctrl, "set_session_fast_sig"):
+                    ctrl.set_session_fast_sig(fast_sig)
+            if conflict:
+                continue
+            _reconcile_stored_sessions(ctrl, dc, now)
+            if summary_only and hasattr(ctrl, "list_connection_session_summaries"):
+                rows = ctrl.list_connection_session_summaries(limit=limit)
+                return [_refresh_live(r["summary"], now) for r in rows]
+            stored = ctrl.list_connection_sessions()
+            out = [_refresh_live(r["payload"], now) for r in stored]
+            return out[:limit] if limit else out
 
-    plans = src["plans"] if src.get("plans_known") else None
-    fresh = build_sessions(src["events"], src["nas"], src["marks"], dc, now=now, limit=None,
-                           daemon_status=ds, server_marks=_server_marks(src["nas"]),
-                           presence_gaps=src["gaps"], plans=plans)
-    fresh = [_jsonable(p) for p in fresh]
+        plans = src["plans"] if src.get("plans_known") else None
+        fresh_raw = build_sessions(src["events"], src["nas"], src["marks"], dc, now=now, limit=None,
+                                   daemon_status=ds, server_marks=_server_marks(src["nas"]),
+                                   presence_gaps=src["gaps"], plans=plans, with_sources=True)
+        fresh_sources = [_jsonable(p.pop("_source", None)) for p in fresh_raw]
+        fresh = [_jsonable(p) for p in fresh_raw]
 
-    # match fresh sessions to stored ones by time overlap (1:1)
-    pairs = []
-    for fi, f in enumerate(fresh):
-        for si, r in enumerate(stored):
-            ov = _overlap(f, r["payload"])
-            if ov > 0:
-                pairs.append((ov, fi, si))
-    pairs.sort(key=lambda x: -x[0])
-    f2s, used_s = {}, set()
-    fresh_overlap_count = {}
-    stored_overlap_count = {}
-    for ov, fi, si in pairs:
-        fresh_overlap_count[fi] = fresh_overlap_count.get(fi, 0) + 1
-        stored_overlap_count[si] = stored_overlap_count.get(si, 0) + 1
-    for ov, fi, si in pairs:
-        if fi in f2s or si in used_s:
-            continue
-        f2s[fi] = si
-        used_s.add(si)
+        records, delete_ids, alias_updates = _plan_session_reconciliation(
+            fresh, fresh_sources, stored, src, dc, now
+        )
 
-    records = []
-    taken_ids = set(r["session_id"] for r in stored)
-    asc = sorted(range(len(fresh)), key=lambda i: _f(fresh[i].get("start_ts"), 0))
-    srcs = _assign_sources(src, [fresh[i] for i in asc])
-    src_by_idx = dict(zip(asc, srcs))
-    for fi, f in enumerate(fresh):
-        if fi in f2s:
-            r = stored[f2s[fi]]
-            payload = _merge_payload(r["payload"], f)
-            sid = r["session_id"]
-            # keep the stored id stable in the payload
-            payload = dict(payload)
-        elif fresh_overlap_count.get(fi, 0) > 1:
-            # a rebuilt session spanning several stored real sessions: keep the stored records
-            continue
+        # Atomic CAS publication: verify inputs did not change while building outside the lock.
+        conflict = False
+        if has_tx:
+            with ctrl.connection_session_transaction():
+                meta_now = ctrl.get_session_inputs_meta() if hasattr(ctrl, "get_session_inputs_meta") else None
+                if not _meta_inputs_equal(meta_before, meta_now):
+                    conflict = True
+                else:
+                    if delete_ids and hasattr(ctrl, "delete_connection_sessions"):
+                        ctrl.delete_connection_sessions(delete_ids)
+                    if alias_updates and hasattr(ctrl, "get_session_aliases") and hasattr(ctrl, "set_session_aliases"):
+                        aliases = ctrl.get_session_aliases()
+                        aliases.update(alias_updates)
+                        ctrl.set_session_aliases(aliases)
+                    if records:
+                        ctrl.upsert_connection_sessions(records)
+                    ctrl.set_session_sources(src)
+                    ctrl.set_session_sync_sig(sig)
+                    new_sync_rev = ctrl.bump_session_sync_rev() if hasattr(ctrl, "bump_session_sync_rev") else 0
+                    if meta_before is not None and hasattr(ctrl, "set_session_fast_sig"):
+                        new_cnt = ctrl.count_connection_sessions() if hasattr(ctrl, "count_connection_sessions") else len(records)
+                        meta_committed = dict(meta_before, sess_count=new_cnt, sync_rev=new_sync_rev)
+                        ctrl.set_session_fast_sig(_fast_inputs_sig(meta_committed, data, dc, ds))
         else:
-            payload = dict(f)
-            sid = "s%d" % int(_f(f.get("start_ts"), 0))
-            base, k = sid, 1
-            while sid in taken_ids:
-                k += 1
-                sid = "%s-%d" % (base, k)
-        taken_ids.add(sid)
-        payload["session_id"] = sid
-        records.append(dict(session_id=sid, payload=payload, source=src_by_idx.get(fi) or {}))
-    if records:
-        ctrl.upsert_connection_sessions(records)
-    ctrl.set_session_sources(src)
-    ctrl.set_session_sync_sig(sig)
-    if hasattr(ctrl, "get_session_inputs_meta") and hasattr(ctrl, "set_session_fast_sig"):
-        meta_after = ctrl.get_session_inputs_meta()
-        ctrl.set_session_fast_sig(_fast_inputs_sig(meta_after, data, dc, ds))
-    _reconcile_stored_sessions(ctrl, dc, now)
+            if delete_ids and hasattr(ctrl, "delete_connection_sessions"):
+                ctrl.delete_connection_sessions(delete_ids)
+            if records:
+                ctrl.upsert_connection_sessions(records)
+            ctrl.set_session_sources(src)
+            ctrl.set_session_sync_sig(sig)
+            if meta_before is not None and hasattr(ctrl, "set_session_fast_sig"):
+                new_cnt = ctrl.count_connection_sessions() if hasattr(ctrl, "count_connection_sessions") else len(records)
+                meta_committed = dict(meta_before, sess_count=new_cnt)
+                ctrl.set_session_fast_sig(_fast_inputs_sig(meta_committed, data, dc, ds))
+
+        if conflict:
+            continue
+        break
+
     if summary_only and hasattr(ctrl, "list_connection_session_summaries"):
         rows = ctrl.list_connection_session_summaries(limit=limit)
         return [_refresh_live(r["summary"], now) for r in rows]
